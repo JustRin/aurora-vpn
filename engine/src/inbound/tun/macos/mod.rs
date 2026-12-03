@@ -234,7 +234,7 @@ async fn watch_interface(
         let (v4, v6) = tokio::task::spawn_blocking(move || (route::default_if(false, &name), route::default_if(true, &name)))
             .await
             .unwrap_or((None, None));
-        if (v4, v6) != (current_v4, current_v6) {
+        if v4 != current_v4 || v6 != current_v6 {
             let (i4, i6) = (v4.as_ref().map_or(0, |(i, _, _)| *i), v6.as_ref().map_or(0, |(i, _, _)| *i));
             crate::info!("tun", "сетевой интерфейс сменился: {i4}/{i6}");
             set_bypass_interface(i4, i6);
