@@ -700,11 +700,11 @@ async fn handshake_inner(mut io: BoxStream, cfg: &TlsConfig) -> io::Result<Tls13
 }
 
 fn reality_rejected(cfg: &TlsConfig, post_quantum: bool, landed: bool) -> io::Error {
-    if let Some(reality) = &cfg.reality {
-        if !post_quantum && landed {
-            reality.post_quantum.store(true, Ordering::Relaxed);
-            return io::Error::other(Retry::RealityWantsPostQuantum);
-        }
+    if cfg.reality.is_some() && !post_quantum && landed {
+        // Не закрепляем post_quantum до успешного повтора: иначе разовый алерт или
+        // captive-portal на Wi-Fi навсегда переключил бы узел на 2-сегментный
+        // ClientHello (X25519MLKEM768), второй сегмент которого режет ТСПУ.
+        return io::Error::other(Retry::RealityWantsPostQuantum);
     }
     invalid("reality: сервер не подтвердил себя (неверный public_key или short_id?)")
 }

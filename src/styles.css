@@ -2158,6 +2158,14 @@ html[data-platform="linux"] .app {
 .node-meta > .chip {
   flex-shrink: 0;
 }
+.node-country {
+  color: var(--text-dim);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.node-sep {
+  flex-shrink: 0;
+}
 /* Ужимается первым адрес: транспорт («REALITY», «WireGuard · obfs») говорит о
    сервере больше, чем его хост, и обрезается последним. Адрес не сжимается
    наравне со всеми, а растёт с нуля в то, что осталось: при пропорциональном

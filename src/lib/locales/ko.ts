@@ -75,6 +75,9 @@ export const ko: Record<keyof typeof ru, string> = {
   "set.tunNeedsAdmin.mac":
     "코어에 아직 root 권한이 부여되지 않아 TUN 모드를 쓸 수 없습니다. macOS가 관리자 암호를 한 번 묻습니다. 터미널에서 실행하는 방법도 있습니다:",
 
+  "set.coreEngine": "엔진",
+  "set.coreEngineHint":
+    "Aura — 내장 Rust 엔진(낮은 메모리 사용, Veil·XHTTP·MASQUE·VLESS 암호화 네이티브 지원). WireGuard/WARP 및 TUIC는 자동으로 sing-box로 전환됩니다.",
   "set.tunSection": "TUN 옵션",
   "set.tunStack": "네트워크 스택",
   "set.tunStackHint":
@@ -180,6 +183,8 @@ export const ko: Record<keyof typeof ru, string> = {
   "set.aboutSection": "정보",
   "set.appVersion": "앱 버전",
   "set.coreVersion": "코어",
+  "set.countryData": "국가 데이터",
+  "set.countrySource": "IP Geolocation by DB-IP (CC BY 4.0)",
 
   "set.statsSection": "통계",
   "set.statsRetention": "기록 보관 기간",

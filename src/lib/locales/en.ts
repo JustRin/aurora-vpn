@@ -77,6 +77,9 @@ export const en: Record<keyof typeof ru, string> = {
   "set.tunNeedsAdmin.mac":
     "The core has not been granted root yet, so TUN mode is unavailable. macOS will ask for the administrator password once; alternatively, launch the app from a terminal:",
 
+  "set.coreEngine": "Engine",
+  "set.coreEngineHint":
+    "Aura — built-in Rust engine (lower memory, native Veil, XHTTP, MASQUE and VLESS Encryption). Falls back to sing-box automatically for WireGuard/WARP and TUIC.",
   "set.tunSection": "TUN options",
   "set.tunStack": "Network stack",
   "set.tunStackHint":
@@ -188,6 +191,8 @@ export const en: Record<keyof typeof ru, string> = {
   "set.aboutSection": "About",
   "set.appVersion": "App version",
   "set.coreVersion": "Core",
+  "set.countryData": "Country data",
+  "set.countrySource": "IP Geolocation by DB-IP (CC BY 4.0)",
 
   "set.statsSection": "Statistics",
   "set.statsRetention": "History retention",

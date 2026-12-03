@@ -35,3 +35,6 @@
 # gomobile calls the handler's methods by name through go.Seq.
 -keep class com.aurora.vpn.StatsClient { *; }
 -keep class com.aurora.vpn.BoxPlatform { *; }
+
+# Direct JNI bridge to embedded aura-engine in libaurora_vpn_lib.so.
+-keep class com.aurora.vpn.AuraNative { *; }

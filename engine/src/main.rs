@@ -68,7 +68,7 @@ fn main() -> ExitCode {
             if let Some(dir) = arg_value(&args, &["-D", "--directory"]) {
                 let _ = std::env::set_current_dir(dir);
             }
-            match start(Options { config: PathBuf::from(path), wintun: None, log: None }) {
+            match start(Options { config: PathBuf::from(path), wintun: None, tun_fd: None, log: None }) {
                 Ok(engine) => {
                     wait_for_exit();
                     engine.stop();
@@ -88,5 +88,25 @@ fn wait_for_exit() {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
         return;
     };
-    let _ = runtime.block_on(tokio::signal::ctrl_c());
+    runtime.block_on(async {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    if let Some(s) = sigterm.as_mut() {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    });
 }

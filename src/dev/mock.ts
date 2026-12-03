@@ -74,6 +74,7 @@ const snapshot: Snapshot = {
   settings: {
     language: "system",
     tunnelMode: "tun",
+    coreEngine: "aura",
     mixedPort: 2080,
     clashPort: 9191,
     allowLan: false,
@@ -183,6 +184,10 @@ const snapshot: Snapshot = {
   },
   traffic: { upload: 0, download: 0, upSpeed: 0, downSpeed: 0, connections: 0 },
   latency: { a: 48, b: 61 },
+  countries: {
+    "nl.example.net": { code: "NL", ru: "Нидерланды", en: "Netherlands" },
+    "fi.example.net": { code: "FI", ru: "Финляндия", en: "Finland" },
+  },
   activeId: "a",
   coreVersion: "sing-box version 1.14.0",
   autostart: "off",

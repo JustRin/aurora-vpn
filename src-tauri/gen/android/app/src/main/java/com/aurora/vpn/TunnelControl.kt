@@ -19,6 +19,7 @@ object TunnelPrefs {
     private const val FILE = "tunnel"
     private const val KEY_CONFIG = "configPath"
     private const val KEY_SERVER = "serverName"
+    private const val KEY_ENGINE = "engine"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -28,6 +29,12 @@ object TunnelPrefs {
     }
 
     fun configPath(context: Context): String? = prefs(context).getString(KEY_CONFIG, null)
+
+    fun saveEngine(context: Context, engine: String) {
+        prefs(context).edit().putString(KEY_ENGINE, engine).apply()
+    }
+
+    fun engine(context: Context): String = prefs(context).getString(KEY_ENGINE, "aura") ?: "aura"
 
     fun saveServerName(context: Context, name: String) {
         prefs(context).edit().putString(KEY_SERVER, name).apply()

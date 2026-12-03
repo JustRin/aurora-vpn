@@ -190,6 +190,14 @@ impl Tracker {
         entry.errors = entry.errors.saturating_add(1);
     }
 
+    pub fn counters(&self) -> (u64, u64, usize) {
+        (
+            self.up_total.load(Ordering::Relaxed),
+            self.down_total.load(Ordering::Relaxed),
+            self.state.lock().conns.len(),
+        )
+    }
+
     pub fn snapshot(&self) -> Value {
         // Снимаем ссылки под замком, а JSON собираем уже без него, чтобы
         // опрос `/connections` не задерживал открытие и закрытие соединений.

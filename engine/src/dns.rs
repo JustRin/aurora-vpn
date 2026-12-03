@@ -479,7 +479,8 @@ struct Server {
     dial_lock: tokio::sync::Mutex<()>,
     /// Keep-alive пул для DoH.
     https_pool: Mutex<Vec<HttpsConn>>,
-    cache: Mutex<HashMap<(String, u16), (Vec<u8>, Instant)>>,
+    /// Кэш ответов с поколением сети: смена Wi-Fi/LTE сразу сбрасывает старые записи.
+    cache: Mutex<HashMap<(String, u16), (Vec<u8>, Instant, u64)>>,
     /// Одинаковые запросы в полёте (singleflight).
     inflight: Mutex<HashMap<(String, u16), Arc<InflightTx>>>,
 }
@@ -666,8 +667,9 @@ impl Dns {
 
     async fn exchange_cached(&self, server: &Arc<Server>, query: &[u8], name: &str, qtype: u16) -> io::Result<Vec<u8>> {
         let key = (name.to_string(), qtype);
-        if let Some((cached, until)) = server.cache.lock().get(&key) {
-            if *until > Instant::now() {
+        let net_gen = network_generation();
+        if let Some((cached, until, entry_gen)) = server.cache.lock().get(&key) {
+            if *entry_gen == net_gen && *until > Instant::now() {
                 let mut reply = cached.clone();
                 if reply.len() >= 2 && query.len() >= 2 {
                     reply[..2].copy_from_slice(&query[..2]);
@@ -716,15 +718,18 @@ impl Dns {
         match result {
             Ok(reply) => {
                 if let Some(ttl_secs) = cache_ttl(&reply) {
-                    let mut cache = server.cache.lock();
-                    if cache.len() >= CACHE_MAX {
-                        let now = Instant::now();
-                        cache.retain(|_, (_, until)| *until > now);
+                    let now_gen = network_generation();
+                    if now_gen == net_gen {
+                        let mut cache = server.cache.lock();
                         if cache.len() >= CACHE_MAX {
-                            cache.clear();
+                            let now = Instant::now();
+                            cache.retain(|_, (_, until, g)| *g == now_gen && *until > now);
+                            if cache.len() >= CACHE_MAX {
+                                cache.clear();
+                            }
                         }
+                        cache.insert(key, (reply.clone(), Instant::now() + Duration::from_secs(u64::from(ttl_secs)), net_gen));
                     }
-                    cache.insert(key, (reply.clone(), Instant::now() + Duration::from_secs(u64::from(ttl_secs))));
                 }
                 let _ = tx.send(Ok(reply.clone()));
                 Ok(reply)
@@ -1070,11 +1075,7 @@ async fn exchange_udp(addr: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
                 buf.truncate(n);
                 // Обрезанный ответ (TC): добираем по TCP.
                 if buf.get(2).is_some_and(|f| f & 0x02 != 0) {
-                    let mut stream: BoxStream = Box::new(tcp_connect_any(vec![addr]).await?);
-                    let mut frame = Vec::with_capacity(query.len() + 2);
-                    frame.extend_from_slice(&(query.len() as u16).to_be_bytes());
-                    frame.extend_from_slice(query);
-                    return tcp_roundtrip(&mut stream, &frame).await;
+                    return exchange_tcp_once(addr, query).await;
                 }
                 return Ok(buf);
             }
@@ -1082,7 +1083,19 @@ async fn exchange_udp(addr: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
             Err(_) => continue,
         }
     }
-    Err(other(format!("dns: {addr} не ответил")))
+    // Если Wi-Fi роутер/провайдер режет или теряет внешний UDP:53 (например к 77.88.8.8),
+    // пробуем один раз по TCP:53 до того же сервера.
+    exchange_tcp_once(addr, query)
+        .await
+        .map_err(|_| other(format!("dns: {addr} не ответил")))
+}
+
+async fn exchange_tcp_once(addr: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
+    let mut stream: BoxStream = Box::new(tcp_connect_any(vec![addr]).await?);
+    let mut frame = Vec::with_capacity(query.len() + 2);
+    frame.extend_from_slice(&(query.len() as u16).to_be_bytes());
+    frame.extend_from_slice(query);
+    tcp_roundtrip(&mut stream, &frame).await
 }
 
 #[cfg(test)]
@@ -1196,5 +1209,32 @@ mod tests {
         assert_ne!(a, fake.allocate("b.example", QTYPE_A));
         assert_eq!(fake.lookup(a).as_deref(), Some("a.example"));
         assert_eq!(fake.lookup("8.8.8.8".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn cache_entry_expires_when_network_generation_changes() {
+        let opts = DnsOpts {
+            servers: vec![DnsServerOpts { kind: "local".into(), tag: "local".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let rules = DnsRules::new(&[], &HashMap::new(), Arc::new(RwLock::new(String::new())));
+        let dns = Dns::new(&opts, "local", rules).unwrap();
+        let server = dns.servers.get("local").unwrap();
+
+        let q = encode_query("example.com", QTYPE_A, 42);
+        let (_, _, end) = parse_question(&q).unwrap();
+        let reply = answer_with_ip(&q, end, "198.51.100.1".parse().unwrap(), 300);
+        let gen = network_generation();
+        server
+            .cache
+            .lock()
+            .insert(("example.com".into(), QTYPE_A), (reply, Instant::now() + Duration::from_secs(300), gen));
+
+        // В том же поколении сети запись валидна.
+        assert!(server.cache.lock().get(&("example.com".into(), QTYPE_A)).is_some_and(|(_, _, g)| *g == network_generation()));
+
+        // После смены сети (Wi-Fi ↔ LTE) старая запись кэша считается протухшей.
+        crate::common::bump_network_generation();
+        assert!(!server.cache.lock().get(&("example.com".into(), QTYPE_A)).is_some_and(|(_, _, g)| *g == network_generation()));
     }
 }

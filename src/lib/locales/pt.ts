@@ -77,6 +77,9 @@ export const pt: Record<keyof typeof ru, string> = {
   "set.tunNeedsAdmin.mac":
     "O núcleo ainda não recebeu root, então o modo TUN não está disponível. O macOS vai pedir a senha de administrador uma vez; outra opção é abrir o aplicativo pelo terminal:",
 
+  "set.coreEngine": "Motor",
+  "set.coreEngineHint":
+    "Aura — motor integrado em Rust (menos memória, suporte nativo a Veil, XHTTP, MASQUE e criptografia VLESS). Usa sing-box automaticamente para WireGuard/WARP e TUIC.",
   "set.tunSection": "Opções do TUN",
   "set.tunStack": "Pilha de rede",
   "set.tunStackHint":
@@ -188,6 +191,8 @@ export const pt: Record<keyof typeof ru, string> = {
   "set.aboutSection": "Sobre",
   "set.appVersion": "Versão do aplicativo",
   "set.coreVersion": "Núcleo",
+  "set.countryData": "Dados de países",
+  "set.countrySource": "IP Geolocation by DB-IP (CC BY 4.0)",
 
   "set.statsSection": "Estatísticas",
   "set.statsRetention": "Retenção do histórico",

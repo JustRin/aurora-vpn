@@ -78,6 +78,8 @@ pub struct InboundOpts {
     pub listen_port: u16,
     #[serde(deserialize_with = "listable")]
     pub address: Vec<String>,
+    #[serde(deserialize_with = "listable")]
+    pub route_exclude_address: Vec<String>,
     pub mtu: u32,
     pub auto_route: bool,
     pub strict_route: bool,

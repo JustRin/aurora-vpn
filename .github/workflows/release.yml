@@ -183,6 +183,17 @@ jobs:
           fi
           npm run tauri build -- $ARGS
 
+      # На macOS GUI работает без прав root, поэтому `aura-engine` для TUN-режима
+      # кладётся рядом с `sing-box` внутри Contents/MacOS и получает setuid root
+      # в том же системном запросе пароля (`grant_core_root`).
+      - name: Build aura-engine binary for macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cargo build --release --manifest-path engine/Cargo.toml --bin aura-engine --target ${{ matrix.target }}
+          APP="src-tauri/target/${{ matrix.target }}/release/bundle/macos/Aurora VPN.app"
+          install -m 755 "engine/target/${{ matrix.target }}/release/aura-engine" "$APP/Contents/MacOS/aura-engine"
+
       # macOS ships as a .pkg rather than the .dmg Tauri makes. The builds carry
       # no Apple Developer ID signature, and on Apple Silicon every binary is at
       # least ad-hoc signed by the linker — once a browser has put the
@@ -232,8 +243,8 @@ jobs:
             --version "$PKG_VERSION" \
             --install-location /Applications \
             "$PKG"
-          # The payload must actually contain the app, not an empty root.
-          pkgutil --payload-files "$PKG" | grep -q 'Aurora VPN.app/Contents/MacOS/'
+          # The payload must actually contain the app and aura-engine, not an empty root.
+          pkgutil --payload-files "$PKG" | grep -q 'Aurora VPN.app/Contents/MacOS/aura-engine'
           ls -la upload
 
       # Uniform, space-free names: the download table in the release notes and

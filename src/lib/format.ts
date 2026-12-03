@@ -1,4 +1,5 @@
-import { intlTag, langNow, tNow } from "./i18n";
+import { intlTag, type Lang, langNow, tNow } from "./i18n";
+import type { Country, ServerNode } from "./types";
 
 /** `fmt.byteUnits` is a pipe-separated list so one key covers the whole row. */
 function units(): string[] {
@@ -174,4 +175,51 @@ export function transportLabel(
         ? "TLS"
         : tNow("fmt.noTls");
   return network === "tcp" ? sec : `${sec} · ${network}`;
+}
+
+const regionNamesCache = new Map<Lang, Intl.DisplayNames | null>();
+
+function regionDisplayNames(lang: Lang): Intl.DisplayNames | null {
+  if (regionNamesCache.has(lang)) return regionNamesCache.get(lang) ?? null;
+  let instance: Intl.DisplayNames | null = null;
+  try {
+    if (typeof Intl !== "undefined" && typeof Intl.DisplayNames === "function") {
+      instance = new Intl.DisplayNames([intlTag(lang)], { type: "region" });
+    }
+  } catch {
+    instance = null;
+  }
+  regionNamesCache.set(lang, instance);
+  return instance;
+}
+
+/** Локализованное название страны для выбранного языка интерфейса. */
+export function countryName(country: Country | undefined, lang: Lang): string {
+  if (!country) return "";
+  if (lang === "ru" && country.ru) return country.ru;
+  if (lang === "en" && country.en) return country.en;
+  if (country.code) {
+    try {
+      const intl = regionDisplayNames(lang)?.of(country.code);
+      if (intl && intl !== country.code) return intl;
+    } catch {
+      // Игнорируем нестандартные коды (например, «EU» в старых движках).
+    }
+  }
+  return country.en || country.ru || country.code;
+}
+
+/** Подпись выбранного сервера: «Нидерланды · VLESS · vless-Me».
+ *  Пока страна не определена, кусок отпадает вместе со своим разделителем. */
+export function activeServerLabel(
+  node: ServerNode,
+  country: Country | undefined,
+  lang: Lang,
+): string {
+  const parts: string[] = [];
+  const name = countryName(country, lang);
+  if (name) parts.push(name);
+  parts.push(protocolLabel(node.protocol));
+  parts.push(node.name);
+  return parts.join(" · ");
 }

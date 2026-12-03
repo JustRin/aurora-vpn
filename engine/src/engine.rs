@@ -77,6 +77,16 @@ pub fn clear() {
     *GLOBAL.write() = None;
 }
 
+/// Сбросить пулы, DNS-кэш и полуоткрытые соединения после смены физической сети
+/// (Wi-Fi ↔ мобильная, новый роутер, смена DHCP IP): старые сокеты на мёртвом
+/// интерфейсе иначе висят минутами до TCP keepalive.
+pub fn on_network_change() {
+    crate::common::bump_network_generation();
+    if let Some(ctx) = try_global() {
+        ctx.tracker.close_all();
+    }
+}
+
 /// Подсмотреть начало потока. Прочитанное остаётся в `prefix` и уйдёт на сервер.
 pub async fn sniff_stream<R: AsyncRead + Unpin>(stream: &mut R, meta: &mut Meta, prefix: &mut Vec<u8>) {
     let mut buf = vec![0u8; SNIFF_BYTES];

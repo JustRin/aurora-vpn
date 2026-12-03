@@ -76,6 +76,9 @@ export const ja: Record<keyof typeof ru, string> = {
   "set.tunNeedsAdmin.mac":
     "コアにまだ root 権限が付与されていないため、TUN モードは使えません。macOS が管理者パスワードを一度だけ求めます。ターミナルから起動する方法もあります：",
 
+  "set.coreEngine": "エンジン",
+  "set.coreEngineHint":
+    "Aura — 内蔵の Rust エンジン（省メモリで Veil・XHTTP・MASQUE・VLESS 暗号化にネイティブ対応）。WireGuard/WARP や TUIC では自動的に sing-box に切り替わります。",
   "set.tunSection": "TUN の設定",
   "set.tunStack": "ネットワークスタック",
   "set.tunStackHint":
@@ -185,6 +188,8 @@ export const ja: Record<keyof typeof ru, string> = {
   "set.aboutSection": "情報",
   "set.appVersion": "アプリのバージョン",
   "set.coreVersion": "コア",
+  "set.countryData": "国のデータ",
+  "set.countrySource": "IP Geolocation by DB-IP (CC BY 4.0)",
 
   "set.statsSection": "統計",
   "set.statsRetention": "履歴の保存期間",

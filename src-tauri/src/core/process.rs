@@ -27,18 +27,21 @@ const DETACHED_PROCESS: u32 = 0x0000_0008;
 #[cfg(windows)]
 const ADAPTER_RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
-/// The two engines differ only in their command line and in how they report a
-/// bad configuration, so one supervisor drives both.
+/// The engines differ only in their command line and in how they report a
+/// bad configuration, so one supervisor drives them all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
     SingBox,
+    /// Свой движок на Rust (`engine/`): работает в этом же процессе, а на macOS
+    /// без root-прав у GUI — как setuid-бинарник `aura-engine` рядом с `sing-box`.
+    Aura,
     Xray,
 }
 
 impl Engine {
     fn run_args(self, config: &Path, workdir: &Path) -> Vec<std::ffi::OsString> {
         match self {
-            Engine::SingBox => vec![
+            Engine::SingBox | Engine::Aura => vec![
                 "run".into(),
                 "-c".into(),
                 config.into(),
@@ -51,7 +54,7 @@ impl Engine {
 
     fn check_args(self, config: &Path) -> Vec<std::ffi::OsString> {
         match self {
-            Engine::SingBox => vec!["check".into(), "-c".into(), config.into()],
+            Engine::SingBox | Engine::Aura => vec!["check".into(), "-c".into(), config.into()],
             Engine::Xray => vec!["run".into(), "-test".into(), "-c".into(), config.into()],
         }
     }
@@ -59,6 +62,7 @@ impl Engine {
     pub fn label(self) -> &'static str {
         match self {
             Engine::SingBox => "sing-box",
+            Engine::Aura => "aura-engine",
             Engine::Xray => "Xray",
         }
     }
@@ -67,8 +71,11 @@ impl Engine {
 pub struct CoreSupervisor {
     engine: Engine,
     exe: PathBuf,
+    aura_exe: Option<PathBuf>,
     workdir: PathBuf,
     child: Option<Child>,
+    embedded: Option<aura_engine::Engine>,
+    wintun: Option<PathBuf>,
     pub logs: Arc<Mutex<LogBuffer>>,
 }
 
@@ -77,10 +84,34 @@ impl CoreSupervisor {
         Self {
             engine,
             exe,
+            aura_exe: None,
             workdir,
             child: None,
+            embedded: None,
+            wintun: None,
             logs: Arc::new(Mutex::new(LogBuffer::default())),
         }
+    }
+
+    /// Указать внешний setuid-бинарник `aura-engine` (используется на macOS,
+    /// когда GUI запущен от обычного пользователя и TUN требует setuid root).
+    pub fn set_aura_exe(&mut self, aura_exe: Option<PathBuf>) {
+        self.aura_exe = aura_exe;
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn aura_exe(&self) -> Option<&Path> {
+        self.aura_exe.as_deref()
+    }
+
+    /// Сменить ядро для следующего запуска. Работающее не трогает: его снимет `stop`.
+    pub fn use_engine(&mut self, engine: Engine, wintun: Option<PathBuf>) {
+        self.engine = engine;
+        self.wintun = wintun;
+    }
+
+    pub fn engine(&self) -> Engine {
+        self.engine
     }
 
     /// The binary actually spawned — sing-box has to name it in a routing rule
@@ -89,21 +120,49 @@ impl CoreSupervisor {
         &self.exe
     }
 
+    /// На macOS GUI работает без root, поэтому для TUN `aura-engine` запускается
+    /// отдельным setuid-процессом, как и `sing-box`. В остальных случаях (Linux,
+    /// Windows, macOS под sudo, режим SystemProxy) движок работает в этом процессе.
+    fn spawn_aura_as_child(&self, config: &Path) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.engine == Engine::Aura
+                && !crate::sys::elevate::is_elevated()
+                && wants_tun(config)
+                && self.aura_exe.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = config;
+            false
+        }
+    }
+
     fn base_command(&self) -> Command {
-        let mut cmd = Command::new(&self.exe);
+        let bin = if self.engine == Engine::Aura {
+            self.aura_exe.as_deref().unwrap_or(&self.exe)
+        } else {
+            &self.exe
+        };
+        let mut cmd = Command::new(bin);
         cmd.current_dir(&self.workdir);
         #[cfg(windows)]
         cmd.creation_flags(DETACHED_PROCESS);
-        // Both engines are Go binaries, and Go's default GC lets the heap
-        // double between collections (GOGC=100). A core that mostly shuffles
-        // packet buffers does not need that headroom: collect earlier, and
-        // keep a soft ceiling as the backstop against runaway growth.
-        cmd.env("GOGC", "40");
-        cmd.env("GOMEMLIMIT", "128MiB");
+        if self.engine != Engine::Aura {
+            // Both sing-box and Xray are Go binaries, and Go's default GC lets
+            // the heap double between collections (GOGC=100). A core that mostly
+            // shuffles packet buffers does not need that headroom: collect
+            // earlier, and keep a soft ceiling as the backstop against runaway growth.
+            cmd.env("GOGC", "40");
+            cmd.env("GOMEMLIMIT", "128MiB");
+        }
         cmd
     }
 
     pub fn version(&self) -> Result<String> {
+        if self.engine == Engine::Aura {
+            return Ok(aura_engine::VERSION_LINE.to_string());
+        }
         let out = self
             .base_command()
             .arg("version")
@@ -116,6 +175,11 @@ impl CoreSupervisor {
     /// Validate before spawning so configuration mistakes surface as a readable
     /// message instead of a core that dies half a second after connect.
     pub fn check_config(&self, config: &Path) -> Result<()> {
+        if self.engine == Engine::Aura {
+            return aura_engine::check(config)
+                .map(|_| ())
+                .map_err(|e| AppError::msg(format!("aura-engine отклонил конфигурацию: {e}")));
+        }
         let out = self
             .base_command()
             .args(self.engine.check_args(config))
@@ -137,6 +201,9 @@ impl CoreSupervisor {
     }
 
     pub fn is_running(&mut self) -> bool {
+        if let Some(engine) = &self.embedded {
+            return engine.is_alive();
+        }
         match self.child.as_mut() {
             Some(child) => matches!(child.try_wait(), Ok(None)),
             None => false,
@@ -151,6 +218,9 @@ impl CoreSupervisor {
     {
         if self.is_running() {
             return Err(AppError::msg("ядро уже запущено"));
+        }
+        if self.engine == Engine::Aura && !self.spawn_aura_as_child(config) {
+            return self.start_embedded(config, on_log);
         }
         self.check_config(config)?;
 
@@ -213,8 +283,51 @@ impl CoreSupervisor {
         Ok(pid)
     }
 
+    /// Движок в этом процессе.
+    fn start_embedded<F>(&mut self, config: &Path, on_log: F) -> Result<u32>
+    where
+        F: Fn(LogLine) + Send + Sync + 'static,
+    {
+        if let Some(dead) = self.embedded.take() {
+            dead.stop();
+        }
+        let logs = Arc::clone(&self.logs);
+        let sink = aura_engine::log_sink(move |level, text| {
+            let entry = logs.lock().push(level.to_string(), text.to_string());
+            on_log(entry);
+        });
+        let engine = aura_engine::start(aura_engine::Options {
+            config: config.to_path_buf(),
+            wintun: self.wintun.clone(),
+            tun_fd: None,
+            log: Some(sink),
+        })
+        .map_err(|e| AppError::msg(format!("aura-engine: {e}")))?;
+        self.embedded = Some(engine);
+        Ok(std::process::id())
+    }
+
     pub fn stop(&mut self) {
+        if let Some(engine) = self.embedded.take() {
+            engine.stop();
+        }
         if let Some(mut child) = self.child.take() {
+            // На macOS/Linux шлём SIGTERM дочернему aura-engine, чтобы он успел
+            // убрать scutil DNS и маршруты в Cleanup::drop перед выходом.
+            #[cfg(unix)]
+            if self.engine == Engine::Aura {
+                let pid = child.id() as libc::pid_t;
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while std::time::Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
             let _ = child.kill();
             // Reap it so the TUN adapter handle is released before we return.
             let _ = child.wait();
@@ -256,7 +369,7 @@ fn same_exe(a: &Path, b: &Path) -> bool {
 /// соседнего клиента на sing-box, хоть свой в тестах — ему не мешает: ждать
 /// там нечего. Нечитаемый документ считаем требующим адаптера: лишняя доля
 /// секунды дешевле старта, который упрётся в занятый адаптер.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn wants_tun(config: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(config) else {
         return true;

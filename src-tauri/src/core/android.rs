@@ -35,6 +35,7 @@ use tauri::{AppHandle, Manager, Runtime, Wry};
 
 use crate::core::log::{classify, LogBuffer, LogLine};
 use crate::error::{AppError, Result};
+use crate::settings::CoreEngine;
 use crate::state::{ConnState, Link, Status};
 
 /// Handle to the Kotlin `VpnPlugin`, registered once at startup.
@@ -60,6 +61,8 @@ fn plugin<R: Runtime>(app: &AppHandle<R>) -> Result<&VpnHandle> {
 #[serde(rename_all = "camelCase")]
 struct StartPayload {
     config_path: String,
+    /// Какой движок запускать внутри VpnService: `"aura"` или `"sing-box"`.
+    engine: String,
 }
 
 #[derive(Serialize)]
@@ -95,6 +98,9 @@ pub struct StatusResponse {
     /// tunnel Rust adopts rather than starts.
     #[serde(default)]
     pub started_at_ms: i64,
+    /// Движок, поднявший текущую сессию: `"aura"` или `"sing-box"`.
+    #[serde(default)]
+    pub engine: String,
 }
 
 #[derive(Deserialize)]
@@ -306,6 +312,7 @@ pub fn sync_status(app: &AppHandle, status: &Status, server_name: String) {
 
 pub struct AndroidEngine {
     app: AppHandle,
+    engine: CoreEngine,
     log_file: PathBuf,
     /// Bumped on stop/start so an old tail task notices it has been replaced.
     tail_generation: Arc<AtomicU64>,
@@ -316,13 +323,25 @@ impl AndroidEngine {
     pub fn new(app: AppHandle, log_file: PathBuf) -> Self {
         Self {
             app,
+            engine: CoreEngine::Aura,
             log_file,
             tail_generation: Arc::new(AtomicU64::new(0)),
             logs: Arc::new(Mutex::new(LogBuffer::default())),
         }
     }
 
+    pub fn use_engine(&mut self, engine: CoreEngine) {
+        self.engine = engine;
+    }
+
+    pub fn engine(&self) -> CoreEngine {
+        self.engine
+    }
+
     pub fn version(&self) -> Result<String> {
+        if self.engine == CoreEngine::Aura {
+            return Ok(aura_engine::VERSION_LINE.to_string());
+        }
         let handle = plugin(&self.app)?;
         let resp: VersionResponse = handle
             .0
@@ -348,8 +367,8 @@ impl AndroidEngine {
     }
 
     /// Hand the generated config to the service and start the tunnel. The call
-    /// returns once libbox has either started or refused the config, so errors
-    /// arrive as a message, not as a dead tunnel.
+    /// returns once the engine has either started or refused the config, so
+    /// errors arrive as a message, not as a dead tunnel.
     pub fn start<F>(&mut self, config: &Path, on_log: F) -> Result<u32>
     where
         F: Fn(LogLine) + Send + Sync + 'static,
@@ -358,6 +377,11 @@ impl AndroidEngine {
         let _ = std::fs::remove_file(&self.log_file);
         self.logs.lock().clear();
 
+        let (engine_id, label) = match self.engine {
+            CoreEngine::Aura => ("aura", "aura-engine"),
+            CoreEngine::SingBox => ("sing-box", "sing-box"),
+        };
+
         let handle = plugin(&self.app)?;
         handle
             .0
@@ -365,9 +389,10 @@ impl AndroidEngine {
                 "start",
                 StartPayload {
                     config_path: config.to_string_lossy().into_owned(),
+                    engine: engine_id.to_string(),
                 },
             )
-            .map_err(|e| AppError::msg(format!("не удалось запустить sing-box: {e}")))?;
+            .map_err(|e| AppError::msg(format!("не удалось запустить {label}: {e}")))?;
 
         self.spawn_tail(on_log);
         Ok(0)

@@ -134,10 +134,17 @@ pub fn core_has_root(core: &std::path::Path) -> bool {
 /// A setuid core works for every launch, autostart included, and the app can
 /// still signal it (the real uid stays the user's).
 #[cfg(target_os = "macos")]
-pub fn grant_core_root(core: &std::path::Path) -> Result<()> {
-    let path = shell_quote(&core.to_string_lossy());
-    run_as_root(&format!("chown root:admin {path} && chmod 4750 {path}"))?;
-    if !core_has_root(core) {
+pub fn grant_core_root(cores: &[&std::path::Path]) -> Result<()> {
+    let mut cmds = Vec::new();
+    for core in cores {
+        let path = shell_quote(&core.to_string_lossy());
+        cmds.push(format!("chown root:admin {path} && chmod 4750 {path}"));
+    }
+    if cmds.is_empty() {
+        return Ok(());
+    }
+    run_as_root(&cmds.join(" && "))?;
+    if !cores.iter().all(|c| core_has_root(c)) {
         return Err(crate::error::AppError::msg(
             "права на ядро не применились — проверьте, что приложение лежит в /Applications",
         ));

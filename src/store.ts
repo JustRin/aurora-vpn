@@ -4,6 +4,7 @@ import { create } from "zustand";
 import {
   api,
   errText,
+  onCountries,
   onLatency,
   onLog,
   onNodes,
@@ -17,6 +18,7 @@ import { paletteFor } from "./lib/themes";
 import type {
   AutostartMode,
   ClashMode,
+  CountryMap,
   LatencyMap,
   LogLine,
   ServerNode,
@@ -67,6 +69,7 @@ interface AppStore {
   status: Status;
   traffic: Traffic;
   latency: LatencyMap;
+  countries: CountryMap;
   coreVersion: string;
   appVersion: string;
   autostart: AutostartMode;
@@ -139,6 +142,7 @@ export const useStore = create<AppStore>((set, get) => ({
   },
   traffic: { upload: 0, download: 0, upSpeed: 0, downSpeed: 0, connections: 0 },
   latency: {},
+  countries: {},
   coreVersion: "",
   appVersion: "",
   autostart: "off",
@@ -172,6 +176,7 @@ export const useStore = create<AppStore>((set, get) => ({
         status: snapshot.status,
         traffic: snapshot.traffic,
         latency: snapshot.latency,
+        countries: snapshot.countries ?? {},
         coreVersion: snapshot.coreVersion,
         autostart: snapshot.autostart,
         rootCommand: snapshot.rootCommand ?? "",
@@ -211,6 +216,7 @@ export const useStore = create<AppStore>((set, get) => ({
     // Subscriptions also refresh on a timer, with no UI action to reload from.
     void onSubscriptions((subscriptions: Subscription[]) => set({ subscriptions }));
     void onLatency((latency: LatencyMap) => set((s) => ({ latency: { ...s.latency, ...latency } })));
+    void onCountries((countries: CountryMap) => set({ countries }));
   },
 
   navigate(page) {
@@ -278,6 +284,10 @@ export const useStore = create<AppStore>((set, get) => ({
     if (patch.theme) applyTheme(patch.theme);
     try {
       await api.saveSettings(next);
+      if (patch.coreEngine !== undefined) {
+        const snap = await api.snapshot();
+        set({ coreVersion: snap.coreVersion });
+      }
     } catch (e) {
       get().toast("error", tNow("toast.settingsFailed"), errText(e));
       await get().reload();
@@ -369,6 +379,7 @@ export const useStore = create<AppStore>((set, get) => ({
         status: snapshot.status,
         traffic: snapshot.traffic,
         latency: snapshot.latency,
+        countries: snapshot.countries ?? {},
         coreVersion: snapshot.coreVersion,
         autostart: snapshot.autostart,
         rootCommand: snapshot.rootCommand ?? "",

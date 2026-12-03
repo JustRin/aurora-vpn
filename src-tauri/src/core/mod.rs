@@ -1,8 +1,11 @@
 #[cfg(target_os = "android")]
 pub mod android;
+#[cfg(target_os = "android")]
+pub mod android_jni;
 pub mod balancer;
 pub mod clash;
 pub mod config;
+pub mod geoip;
 pub mod log;
 #[cfg(not(target_os = "android"))]
 pub mod process;

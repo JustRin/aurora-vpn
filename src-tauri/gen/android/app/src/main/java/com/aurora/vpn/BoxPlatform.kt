@@ -2,16 +2,14 @@ package com.aurora.vpn
 
 import android.content.Context
 import android.net.ConnectivityManager
-import android.net.LinkProperties
-import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.util.Log
 import io.nekohasekai.libbox.ConnectionOwner
 import io.nekohasekai.libbox.InterfaceUpdateListener
+import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.LocalDNSTransport
 import io.nekohasekai.libbox.NetworkInterfaceIterator
 import io.nekohasekai.libbox.PlatformInterface
@@ -50,11 +48,6 @@ class BoxPlatform(private val service: AuroraVpnService) : PlatformInterface {
      * is open, and libbox works on a dup of what [openTun] hands back — so this
      * side has to keep its own handle and close it, or the tunnel outlives the
      * engine by the whole life of the process.
-     *
-     * Only ever touched through [swapTun]: libbox opens the interface on its own
-     * thread while the stop path closes it from the main one, and a descriptor
-     * closed twice is worse than one closed never — by then the number can
-     * belong to some other file entirely.
      */
     private var tun: ParcelFileDescriptor? = null
 
@@ -74,6 +67,11 @@ class BoxPlatform(private val service: AuroraVpnService) : PlatformInterface {
         val builder = service.Builder()
         builder.setSession("Aurora VPN")
         builder.setMtu(options.mtu)
+        // Иначе на Android 10+ система считает VPN-сеть лимитной даже поверх Wi-Fi,
+        // из-за чего фоновые проверки и Wi-Fi-валидация ведут себя нестабильно.
+        if (Build.VERSION.SDK_INT >= 29) {
+            builder.setMetered(false)
+        }
 
         val inet4 = options.inet4Address
         while (inet4.hasNext()) {
@@ -90,8 +88,6 @@ class BoxPlatform(private val service: AuroraVpnService) : PlatformInterface {
             try {
                 options.dnsServerAddress?.let { builder.addDnsServer(it.value) }
             } catch (e: Exception) {
-                // No usable IPv4 range for DNS hijack; the in-config resolvers
-                // still work, so this is not fatal.
                 Log.w(TAG, "tun: no DNS hijack address: ${e.message}")
             }
 
@@ -111,7 +107,6 @@ class BoxPlatform(private val service: AuroraVpnService) : PlatformInterface {
                 try {
                     builder.addAllowedApplication(include.next())
                 } catch (_: Exception) {
-                    // The package was uninstalled since the rule was written.
                 }
             }
             val exclude = options.excludePackage
@@ -126,14 +121,7 @@ class BoxPlatform(private val service: AuroraVpnService) : PlatformInterface {
         val pfd = builder.establish()
             ?: throw IllegalStateException("VpnService.establish() вернул null — разрешение отозвано?")
 
-        // `establish()` has already replaced any previous interface; drop our
-        // handle on the old one so a reload does not pile them up.
         swapTun(pfd)
-        // Lend the descriptor instead of `detachFd()`. libbox dups whatever it
-        // is given and closes only its own copy, so a detached original ends up
-        // owned by nobody: the engine stops, the UI says «отключено», and the
-        // interface stays up with every route still pointing into it until the
-        // process dies. Keeping the handle here is what makes stopping real.
         return pfd.fd
     }
 
@@ -150,124 +138,162 @@ class BoxPlatform(private val service: AuroraVpnService) : PlatformInterface {
 
     // ------------------------------------------------------ default interface
 
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var monitor: DefaultNetworkMonitor? = null
 
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            .build()
-
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onCapabilitiesChanged(
-                network: Network,
-                capabilities: NetworkCapabilities,
-            ) {
-                report(network, null, capabilities, listener)
-            }
-
-            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
-                report(network, properties, null, listener)
-            }
-
-            override fun onLost(network: Network) {
-                listener.updateDefaultInterface("", -1, false, false)
-            }
+        monitor?.stop()
+        val mon = DefaultNetworkMonitor(service) { name, index, expensive, _ ->
+            listener.updateDefaultInterface(name, index, expensive, false)
         }
-        networkCallback = callback
-        if (Build.VERSION.SDK_INT >= 31) {
-            connectivity.registerBestMatchingNetworkCallback(
-                request, callback, android.os.Handler(android.os.Looper.getMainLooper()),
-            )
-        } else {
-            connectivity.registerNetworkCallback(request, callback)
-        }
-    }
-
-    private fun report(
-        network: Network,
-        knownProperties: LinkProperties?,
-        knownCapabilities: NetworkCapabilities?,
-        listener: InterfaceUpdateListener,
-    ) {
-        val properties = knownProperties ?: connectivity.getLinkProperties(network) ?: return
-        val name = properties.interfaceName ?: return
-        val index = try {
-            JavaNetworkInterface.getByName(name)?.index ?: -1
-        } catch (_: Exception) {
-            -1
-        }
-        val capabilities = knownCapabilities ?: connectivity.getNetworkCapabilities(network)
-        val expensive =
-            capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false
-        listener.updateDefaultInterface(name, index, expensive, false)
+        monitor = mon
+        mon.start()
     }
 
     override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
-        networkCallback?.let {
-            try {
-                connectivity.unregisterNetworkCallback(it)
-            } catch (_: Exception) {
-            }
-        }
-        networkCallback = null
+        monitor?.stop()
+        monitor = null
         listener.updateDefaultInterface("", -1, false, false)
     }
 
     // ------------------------------------------------------------ interfaces
 
+    /**
+     * Берём список интерфейсов через `ConnectivityManager` (LinkProperties +
+     * NetworkCapabilities), а не только `JavaNetworkInterface.getNetworkInterfaces()`:
+     * на Android 11+ вызовы `raw.mtu`/`isUp`/`supportsMulticast()` могут бросать
+     * `SocketException`, из-за чего прежний код молча выбрасывал `wlan0` из списка
+     * и отдавал пустой `dnsServer`.
+     */
     override fun getInterfaces(): NetworkInterfaceIterator {
-        val interfaces = JavaNetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-        val boxed = interfaces.mapNotNull { raw ->
-            try {
-                BoxNetworkInterface().also { box ->
-                    box.name = raw.name
-                    box.index = raw.index
-                    box.mtu = raw.mtu
-                    // Java renders IPv6 link-local addresses with their scope
-                    // attached (fe80::…%dummy0), and libbox pushes every entry
-                    // straight through netip.MustParsePrefix, which panics on a
-                    // zone. That panic is a Go abort(): it takes the whole
-                    // process down, not just the tunnel. Strip the zone.
-                    box.addresses = StringList(
-                        raw.interfaceAddresses.mapNotNull { entry ->
-                            entry.address.hostAddress
-                                ?.substringBefore('%')
-                                ?.let { "$it/${entry.networkPrefixLength}" }
-                        },
-                    )
-                    box.flags = rawFlags(raw)
-                    box.type = guessType(raw.name)
-                    box.dnsServer = StringList(emptyList())
-                    box.metered = false
-                }
+        val result = ArrayList<BoxNetworkInterface>()
+        val seen = HashSet<String>()
+
+        @Suppress("DEPRECATION")
+        val networks = try {
+            connectivity.allNetworks
+        } catch (_: Exception) {
+            emptyArray()
+        }
+
+        for (network in networks) {
+            val lp = try {
+                connectivity.getLinkProperties(network)
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            val caps = try {
+                connectivity.getNetworkCapabilities(network)
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            val name = lp.interfaceName ?: continue
+            if (name.isEmpty() || !seen.add(name)) continue
+
+            val raw = try {
+                JavaNetworkInterface.getByName(name)
             } catch (_: Exception) {
                 null
             }
+
+            val box = BoxNetworkInterface()
+            box.name = name
+            box.index = raw?.index ?: 0
+            val lpMtu = if (Build.VERSION.SDK_INT >= 29) lp.mtu.takeIf { it > 0 } else null
+            box.mtu = lpMtu ?: safeMtu(raw)
+            // Зона IPv6 (`fe80::…%wlan0`) уронила бы netip.MustParsePrefix в Go.
+            box.addresses = StringList(
+                lp.linkAddresses.mapNotNull { la ->
+                    la.address.hostAddress
+                        ?.substringBefore('%')
+                        ?.let { "$it/${la.prefixLength}" }
+                },
+            )
+            box.dnsServer = StringList(
+                lp.dnsServers.mapNotNull { dns ->
+                    dns.hostAddress?.substringBefore('%')
+                },
+            )
+            box.flags = safeFlags(raw, caps)
+            box.type = transportType(caps, name)
+            box.metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            result.add(box)
         }
+
+        // Фолбэк, если ConnectivityManager не вернул ни одного интерфейса.
+        if (result.isEmpty()) {
+            val rawList = try {
+                JavaNetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            } catch (_: Exception) {
+                emptyList()
+            }
+            for (raw in rawList) {
+                val name = raw.name ?: continue
+                if (!seen.add(name)) continue
+                val box = BoxNetworkInterface()
+                box.name = name
+                box.index = raw.index
+                box.mtu = safeMtu(raw)
+                box.addresses = StringList(
+                    raw.interfaceAddresses.mapNotNull { entry ->
+                        entry.address.hostAddress
+                            ?.substringBefore('%')
+                            ?.let { "$it/${entry.networkPrefixLength}" }
+                    },
+                )
+                box.dnsServer = StringList(emptyList())
+                box.flags = safeFlags(raw, null)
+                box.type = guessType(name)
+                box.metered = false
+                result.add(box)
+            }
+        }
+
         return object : NetworkInterfaceIterator {
             private var index = 0
-            override fun hasNext(): Boolean = index < boxed.size
-            override fun next(): BoxNetworkInterface = boxed[index++]
+            override fun hasNext(): Boolean = index < result.size
+            override fun next(): BoxNetworkInterface = result[index++]
         }
+    }
+
+    private fun safeMtu(raw: JavaNetworkInterface?): Int = try {
+        raw?.mtu?.takeIf { it > 0 } ?: 1500
+    } catch (_: Exception) {
+        1500
     }
 
     /** Unix IFF_* bits, which is what libbox's linkFlags expects. */
-    private fun rawFlags(raw: JavaNetworkInterface): Int {
+    private fun safeFlags(raw: JavaNetworkInterface?, caps: NetworkCapabilities?): Int {
         var flags = 0
-        if (raw.isUp) flags = flags or 0x1 or 0x40 // IFF_UP | IFF_RUNNING
-        if (raw.isLoopback) flags = flags or 0x8 // IFF_LOOPBACK
-        if (raw.isPointToPoint) flags = flags or 0x10 // IFF_POINTOPOINT
-        if (raw.supportsMulticast()) flags = flags or 0x1000 // IFF_MULTICAST
+        val up = try {
+            raw?.isUp ?: (caps != null)
+        } catch (_: Exception) {
+            caps != null
+        }
+        if (up) flags = flags or 0x1 or 0x40 // IFF_UP | IFF_RUNNING
+        if (try { raw?.isLoopback == true } catch (_: Exception) { false }) {
+            flags = flags or 0x8 // IFF_LOOPBACK
+        }
+        if (try { raw?.isPointToPoint == true } catch (_: Exception) { false }) {
+            flags = flags or 0x10 // IFF_POINTOPOINT
+        }
+        if (try { raw?.supportsMulticast() == true } catch (_: Exception) { true }) {
+            flags = flags or 0x1000 // IFF_MULTICAST
+        }
         return flags
     }
 
+    private fun transportType(caps: NetworkCapabilities, name: String): Int = when {
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Libbox.InterfaceTypeWIFI
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> Libbox.InterfaceTypeCellular
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Libbox.InterfaceTypeEthernet
+        else -> guessType(name)
+    }
+
     private fun guessType(name: String): Int = when {
-        name.startsWith("wlan") || name.startsWith("ap") -> io.nekohasekai.libbox.Libbox.InterfaceTypeWIFI
-        name.startsWith("rmnet") || name.startsWith("ccmni") -> io.nekohasekai.libbox.Libbox.InterfaceTypeCellular
-        name.startsWith("eth") -> io.nekohasekai.libbox.Libbox.InterfaceTypeEthernet
-        else -> io.nekohasekai.libbox.Libbox.InterfaceTypeOther
+        name.startsWith("wlan") || name.startsWith("ap") -> Libbox.InterfaceTypeWIFI
+        name.startsWith("rmnet") || name.startsWith("ccmni") -> Libbox.InterfaceTypeCellular
+        name.startsWith("eth") -> Libbox.InterfaceTypeEthernet
+        else -> Libbox.InterfaceTypeOther
     }
 
     // ------------------------------------------------------ process matching

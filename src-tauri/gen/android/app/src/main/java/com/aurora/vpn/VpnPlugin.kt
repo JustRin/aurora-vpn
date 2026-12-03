@@ -27,6 +27,7 @@ import kotlin.math.roundToInt
 @InvokeArg
 class StartArgs {
     var configPath: String = ""
+    var engine: String = "aura"
 }
 
 @InvokeArg
@@ -120,6 +121,7 @@ class VpnPlugin(private val activity: Activity) : Plugin(activity) {
 
         val intent = Intent(activity, AuroraVpnService::class.java)
             .putExtra(AuroraVpnService.EXTRA_CONFIG_PATH, args.configPath)
+            .putExtra(AuroraVpnService.EXTRA_ENGINE, args.engine.ifEmpty { "aura" })
         ContextCompat.startForegroundService(activity, intent)
     }
 
@@ -146,13 +148,22 @@ class VpnPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun status(invoke: Invoke) {
+        val alive = VpnState.running && (
+            VpnState.engine != "aura" ||
+                try {
+                    AuraNative.isAlive()
+                } catch (_: Throwable) {
+                    false
+                }
+            )
         invoke.resolve(
             JSObject()
-                .put("running", VpnState.running)
+                .put("running", alive)
                 .put("phase", VpnState.phase.name.lowercase())
                 .put("lastError", VpnState.lastError)
                 .put("stopReason", VpnState.stopReason)
-                .put("startedAtMs", VpnState.startedAtMs),
+                .put("startedAtMs", VpnState.startedAtMs)
+                .put("engine", VpnState.engine),
         )
     }
 

@@ -77,6 +77,9 @@ export const ar: Record<keyof typeof ru, string> = {
   "set.tunNeedsAdmin.mac":
     "لم تُمنح النواة صلاحيات root بعد، لذا وضع TUN غير متاح. سيطلب macOS كلمة مرور المسؤول مرة واحدة؛ أو شغّل التطبيق من الطرفية:",
 
+  "set.coreEngine": "المحرّك",
+  "set.coreEngineHint":
+    "‏Aura — محرّك Rust مدمج (ذاكرة أقل ودعم أصيل لـ Veil وXHTTP وMASQUE وتشفير VLESS). يعود تلقائيًا إلى sing-box لـ WireGuard/WARP وTUIC.",
   "set.tunSection": "خيارات TUN",
   "set.tunStack": "حزمة الشبكة",
   "set.tunStackHint":
@@ -186,6 +189,8 @@ export const ar: Record<keyof typeof ru, string> = {
   "set.aboutSection": "حول",
   "set.appVersion": "إصدار التطبيق",
   "set.coreVersion": "النواة",
+  "set.countryData": "بيانات الدول",
+  "set.countrySource": "IP Geolocation by DB-IP (CC BY 4.0)",
 
   "set.statsSection": "الإحصائيات",
   "set.statsRetention": "مدة حفظ السجل",

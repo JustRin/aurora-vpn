@@ -74,6 +74,9 @@ export const zh: Record<keyof typeof ru, string> = {
   "set.tunNeedsAdmin.mac":
     "尚未向内核授予 root 权限，因此无法使用 TUN 模式。macOS 会请求一次管理员密码；也可以在终端中启动应用：",
 
+  "set.coreEngine": "核心引擎",
+  "set.coreEngineHint":
+    "Aura — 内置 Rust 引擎（更低内存占用，原生支持 Veil、XHTTP、MASQUE 与 VLESS 加密）。WireGuard/WARP 和 TUIC 会自动回退到 sing-box。",
   "set.tunSection": "TUN 选项",
   "set.tunStack": "网络栈",
   "set.tunStackHint":
@@ -176,6 +179,8 @@ export const zh: Record<keyof typeof ru, string> = {
   "set.aboutSection": "关于",
   "set.appVersion": "应用版本",
   "set.coreVersion": "内核",
+  "set.countryData": "国家数据",
+  "set.countrySource": "IP Geolocation by DB-IP (CC BY 4.0)",
 
   "set.statsSection": "统计",
   "set.statsRetention": "历史保留期限",

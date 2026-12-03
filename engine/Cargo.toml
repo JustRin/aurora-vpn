@@ -13,6 +13,11 @@ path = "src/lib.rs"
 name = "aura-engine"
 path = "src/main.rs"
 
+[features]
+# Стек TCP в пространстве пользователя (smoltcp): на Android включается всегда,
+# на десктопе — для модульных тестов Android-пути без эмулятора.
+userspace-tcp = ["dep:smoltcp"]
+
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
 serde = { version = "1", features = ["derive"] }
@@ -56,6 +61,13 @@ aura-veil = { path = "../veil" }
 brotli-decompressor = "5"
 flate2 = "1"
 regex-lite = "0.1"
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"], optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 wintun = "0.5"

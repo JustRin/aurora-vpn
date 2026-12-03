@@ -60,6 +60,9 @@ object VpnState {
 
     @Volatile var phase = Phase.IDLE
 
+    /** Движок, ведущий текущую сессию: `"aura"` или `"sing-box"`. */
+    @Volatile var engine = "aura"
+
     /** What Rust polls through `status`. */
     val running: Boolean get() = phase == Phase.RUNNING
 

@@ -3,8 +3,14 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 
 import { BALANCERS, balancerEntry, balancerMeta, onBackup } from "../lib/balancers";
-import { latencyTier, protocolLabel, transportLabel } from "../lib/format";
-import { useT } from "../lib/i18n";
+import {
+  activeServerLabel,
+  countryName,
+  latencyTier,
+  protocolLabel,
+  transportLabel,
+} from "../lib/format";
+import { useLang, useT } from "../lib/i18n";
 import { shownServerId } from "../lib/types";
 import { useStore } from "../store";
 import { Modal } from "./ui";
@@ -36,10 +42,12 @@ function subscribeTouch(onChange: () => void) {
  */
 export function ServerPicker() {
   const t = useT();
+  const lang = useLang();
   const nodes = useStore((s) => s.nodes);
   const status = useStore((s) => s.status);
   const balancer = useStore((s) => s.settings.balancer ?? "manual");
   const latency = useStore((s) => s.latency);
+  const countries = useStore((s) => s.countries);
   const testing = useStore((s) => s.busy.latency);
   const selectServer = useStore((s) => s.selectServer);
   const saveSettings = useStore((s) => s.saveSettings);
@@ -71,6 +79,7 @@ export function ServerPicker() {
   // moved it away from the pick.
   const shownId = shownServerId(status);
   const active = nodes.find((n) => n.id === shownId);
+  const activeCountry = active ? countries[active.address] : undefined;
   const ping = active ? latency[active.id] : undefined;
   const strategy = balancerEntry(balancer);
   const backup = onBackup(balancer, status);
@@ -119,6 +128,8 @@ export function ServerPicker() {
       )}
       {nodes.map((node) => {
         const ms = latency[node.id];
+        const country = countries[node.address];
+        const countryFull = countryName(country, lang);
         const on = !strategy && node.id === shownId;
         const routed = !!strategy && node.id === shownId;
         return (
@@ -136,7 +147,13 @@ export function ServerPicker() {
             </span>
             <span className="grow" style={{ minWidth: 0 }}>
               <span className="picker-name truncate">{node.name}</span>
-              <span className="picker-meta truncate">
+              <span className="picker-meta truncate" title={countryFull || undefined}>
+                {country?.code && (
+                  <>
+                    <span className="node-country">{country.code}</span>
+                    {" · "}
+                  </>
+                )}
                 {protocolLabel(node.protocol)} ·{" "}
                 {transportLabel(node.security, node.network, node.protocol, node.alpn)}
               </span>
@@ -181,8 +198,8 @@ export function ServerPicker() {
           {!active
             ? t("pick.select")
             : strategy
-              ? `${t(strategy.label)} · ${active.name}`
-              : active.name}
+              ? `${t(strategy.label)} · ${activeCountry?.code ? `${activeCountry.code} · ` : ""}${active.name}`
+              : activeServerLabel(active, activeCountry, lang)}
         </span>
         {ping != null && (
           <>

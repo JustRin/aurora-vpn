@@ -120,7 +120,7 @@ mod engine {
                 LogLine { seq: 0, level: level.to_string(), text: format!("veil: {text}") },
             );
         });
-        let engine = aura_engine::start(aura_engine::Options { config: path, wintun: None, log: Some(sink) })
+        let engine = aura_engine::start(aura_engine::Options { config: path, wintun: None, tun_fd: None, log: Some(sink) })
             .map_err(|e| AppError::msg(format!("Veil: движок не запустился: {e}")))?;
         *state.veil.lock() = Some(engine);
         Ok(ports)

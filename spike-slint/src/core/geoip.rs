@@ -16,9 +16,13 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
+use chrono::Datelike;
 use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, Semaphore};
 
 use crate::error::{AppError, Result};
 use crate::state::AppState;
@@ -27,10 +31,21 @@ use crate::state::AppState;
 const DB_FILE: &str = "dbip-country.mmdb";
 /// Документ хранилища: адрес → страна.
 const CACHE: &str = "countries";
+/// Таймаут скачивания базы (~8 МБ gzip).
+const DB_TIMEOUT: Duration = Duration::from_secs(30);
+/// Таймаут одного DNS/DoH-запроса при определении IP сервера.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Сколько адресов резолвим параллельно, чтобы пул FREE не тормозил на минутах
+/// и не открывал сотни сокетов разом.
+const RESOLVE_CONCURRENCY: usize = 16;
+
+/// Одновременные стартовые и событийные вызовы не должны качать базу в один и
+/// тот же `.part`-файл наперегонки.
+static DB_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 /// Страна с названием на обоих языках интерфейса: перевод берётся из самой
 /// базы, чтобы не заводить таблицу на две с половиной сотни стран.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Country {
     /// Двухбуквенный код в верхнем регистре: «NL».
@@ -39,8 +54,53 @@ pub struct Country {
     pub en: String,
 }
 
+/// Результат обновления карты стран: актуальный кэш и необязательная причина,
+/// почему новые адреса не удалось определить.
+pub struct ResolveOutcome {
+    pub countries: HashMap<String, Country>,
+    pub error: Option<String>,
+}
+
 pub fn db_path(state: &AppState) -> PathBuf {
     state.paths.config_dir.join(DB_FILE)
+}
+
+/// Есть ли в списке серверы, чья страна ещё не известна.
+pub fn has_unknown_nodes(state: &AppState) -> bool {
+    let known = state.countries.read();
+    state
+        .nodes
+        .read()
+        .iter()
+        .any(|node| !node.address.trim().is_empty() && !known.contains_key(&node.address))
+}
+
+/// Календарный месяц выпуска и предыдущий — без сдвига на 28 дней, который
+/// 29–31 числа давал один и тот же месяц дважды.
+fn candidate_months(now: chrono::DateTime<chrono::Utc>) -> [(i32, u32); 2] {
+    let (year, month) = (now.year(), now.month());
+    let prev = if month == 1 {
+        (year - 1, 12)
+    } else {
+        (year, month - 1)
+    };
+    [(year, month), prev]
+}
+
+fn build_client(proxy: Option<&str>, timeout: Duration) -> Result<reqwest::Client> {
+    let builder = crate::net::http_builder()
+        .timeout(timeout)
+        .no_proxy()
+        .user_agent("Aurora-VPN/0.1");
+    let builder = match proxy {
+        Some(url) => builder.proxy(reqwest::Proxy::all(url)?),
+        None => builder,
+    };
+    Ok(builder.build()?)
+}
+
+fn has_non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
 }
 
 /// Скачать базу, если её ещё нет.
@@ -48,23 +108,42 @@ pub fn db_path(state: &AppState) -> PathBuf {
 /// Файл именован месяцем выпуска; в первых числах свежего может ещё не быть,
 /// поэтому при неудаче берётся прошлый. Повторных загрузок нет: страна у
 /// адреса меняется примерно никогда, а мегабайты на старте ни к чему.
-pub async fn ensure_db(state: &AppState) -> Result<PathBuf> {
+/// Если передан локальный прокси поднятого туннеля, сперва пробуем через него
+/// (на случай, если DB-IP режет провайдер), а при сбое — напрямую.
+pub async fn ensure_db_via(state: &AppState, proxy: Option<&str>) -> Result<PathBuf> {
     let path = db_path(state);
-    if path.is_file() {
+    if has_non_empty_file(&path) {
         return Ok(path);
     }
 
-    let now = chrono::Utc::now();
-    let months = [now, now - chrono::Duration::days(28)];
+    let _guard = DB_LOCK.get_or_init(|| Mutex::new(())).lock().await;
+    if has_non_empty_file(&path) {
+        return Ok(path);
+    }
+
+    let months = candidate_months(chrono::Utc::now());
+    let routes: Vec<Option<&str>> = match proxy {
+        Some(p) => vec![Some(p), None],
+        None => vec![None],
+    };
+
     let mut last: Option<String> = None;
-    for month in months {
-        let url = format!(
-            "https://download.db-ip.com/free/dbip-country-lite-{}.mmdb.gz",
-            month.format("%Y-%m")
-        );
-        match fetch(&url, &path).await {
-            Ok(()) => return Ok(path),
-            Err(err) => last = Some(err.to_string()),
+    for route in routes {
+        let client = match build_client(route, DB_TIMEOUT) {
+            Ok(client) => client,
+            Err(err) => {
+                last = Some(err.to_string());
+                continue;
+            }
+        };
+        for (year, month) in months {
+            let url = format!(
+                "https://download.db-ip.com/free/dbip-country-lite-{year:04}-{month:02}.mmdb.gz"
+            );
+            match fetch(&client, &url, &path).await {
+                Ok(()) => return Ok(path),
+                Err(err) => last = Some(err.to_string()),
+            }
         }
     }
     Err(AppError::msg(format!(
@@ -73,10 +152,10 @@ pub async fn ensure_db(state: &AppState) -> Result<PathBuf> {
     )))
 }
 
-async fn fetch(url: &str, path: &std::path::Path) -> Result<()> {
+async fn fetch(client: &reqwest::Client, url: &str, path: &Path) -> Result<()> {
     use std::io::Read;
 
-    let packed = crate::net::http_client()
+    let packed = client
         .get(url)
         .send()
         .await?
@@ -90,10 +169,19 @@ async fn fetch(url: &str, path: &std::path::Path) -> Result<()> {
     tokio::task::spawn_blocking(move || -> Result<()> {
         let mut plain = Vec::new();
         flate2::read::GzDecoder::new(&packed[..]).read_to_end(&mut plain)?;
-        // Через временный файл: оборванная загрузка не должна оставить огрызок,
-        // который в следующий раз примут за готовую базу.
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Через временный файл с проверкой формата: оборванная или битая
+        // загрузка не должна подменить готовую базу.
         let temp = target.with_extension("part");
         std::fs::write(&temp, &plain)?;
+        if let Err(err) = maxminddb::Reader::open_readfile(&temp) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(AppError::msg(format!("база стран повреждена: {err}")));
+        }
+        // На Windows `rename` падает, если целевой файл уже существует.
+        let _ = std::fs::remove_file(&target);
         std::fs::rename(&temp, &target)?;
         Ok(())
     })
@@ -101,30 +189,171 @@ async fn fetch(url: &str, path: &std::path::Path) -> Result<()> {
     .map_err(|e| AppError::msg(format!("распаковка базы стран не удалась: {e}")))?
 }
 
-/// Адрес узла в IP: литерал берётся как есть, имя резолвится системой.
-async fn resolve(address: &str) -> Option<IpAddr> {
-    if let Ok(ip) = address.parse::<IpAddr>() {
-        return Some(ip);
+/// Убрать квадратные скобки вокруг IPv6-литерала и лишние пробелы.
+fn clean_host(address: &str) -> &str {
+    let trimmed = address.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
+}
+
+/// Развернуть IPv4-mapped IPv6 (`::ffff:1.2.3.4`) в обычный IPv4.
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        IpAddr::V4(_) => ip,
     }
-    tokio::net::lookup_host((address, 0))
+}
+
+/// Является ли адрес публичным: исключаем FakeIP sing-box (`198.18.0.0/15`,
+/// `fc00::/18`), локальные, приватные, CGNAT и документационные диапазоны.
+fn is_public_ip(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            let is_cgnat = a == 100 && (64..=127).contains(&b);
+            let is_fakeip = a == 198 && (b == 18 || b == 19);
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || is_cgnat
+                || is_fakeip)
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            // fc00::/7 — ULA и FakeIP sing-box (fc00::/18).
+            let is_ula_or_fakeip = (seg[0] & 0xfe00) == 0xfc00;
+            // fe80::/10 — link-local unicast.
+            let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+            // 2001:db8::/32 — документационный диапазон.
+            let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula_or_fakeip
+                || is_link_local
+                || is_doc)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct DohResponse {
+    #[serde(rename = "Answer", default)]
+    answer: Vec<DohAnswer>,
+}
+
+#[derive(Deserialize)]
+struct DohAnswer {
+    #[serde(rename = "type", default)]
+    kind: u16,
+    #[serde(default)]
+    data: String,
+}
+
+fn parse_doh_ip(body: &str) -> Option<IpAddr> {
+    let parsed: DohResponse = serde_json::from_str(body).ok()?;
+    for entry in parsed.answer {
+        // 1 = A, 28 = AAAA; CNAME и прочее пропускаем.
+        if entry.kind != 1 && entry.kind != 28 {
+            continue;
+        }
+        if let Ok(ip) = entry.data.trim().parse::<IpAddr>() {
+            let ip = normalize_ip(ip);
+            if is_public_ip(ip) {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
+async fn query_doh_endpoint(
+    client: &reqwest::Client,
+    endpoint: &str,
+    host: &str,
+    rr_type: &str,
+) -> Option<IpAddr> {
+    let url = reqwest::Url::parse_with_params(endpoint, &[("name", host), ("type", rr_type)]).ok()?;
+    let resp = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/dns-json")
+        .send()
         .await
         .ok()?
-        .next()
-        .map(|addr| addr.ip())
+        .error_for_status()
+        .ok()?;
+    let body = resp.text().await.ok()?;
+    parse_doh_ip(&body)
+}
+
+/// Запасной резолв через DoH JSON на случай, когда системный DNS вернул FakeIP
+/// (`198.18.x.x` / `fc00::x` при активном TUN) или оказался недоступен.
+async fn resolve_doh(clients: &[reqwest::Client], host: &str) -> Option<IpAddr> {
+    const ENDPOINTS: [&str; 2] = [
+        "https://cloudflare-dns.com/dns-query",
+        "https://dns.google/resolve",
+    ];
+    for rr_type in ["A", "AAAA"] {
+        for client in clients {
+            for endpoint in ENDPOINTS {
+                if let Some(ip) = query_doh_endpoint(client, endpoint, host, rr_type).await {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Адрес узла в публичный IP: литерал берётся как есть, имя резолвится системой,
+/// а если активен FakeIP или системный DNS не ответил — через DoH.
+async fn resolve(address: &str, doh_clients: &[reqwest::Client]) -> Option<IpAddr> {
+    let host = clean_host(address);
+    if host.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let ip = normalize_ip(ip);
+        return is_public_ip(ip).then_some(ip);
+    }
+    if let Ok(Ok(addrs)) =
+        tokio::time::timeout(RESOLVE_TIMEOUT, tokio::net::lookup_host((host, 0))).await
+    {
+        for addr in addrs {
+            let ip = normalize_ip(addr.ip());
+            if is_public_ip(ip) {
+                return Some(ip);
+            }
+        }
+    }
+    resolve_doh(doh_clients, host).await
 }
 
 /// Дополнить кэш странами адресов, которых в нём ещё нет.
 ///
 /// Возвращает полную карту «адрес → страна», в том числе уже известное:
 /// интерфейс перерисовывает список целиком, и отдавать ему половину смысла нет.
-pub async fn resolve_nodes(state: &AppState) -> HashMap<String, Country> {
-    let mut cache: HashMap<String, Country> = state.store.load(CACHE);
+pub async fn resolve_nodes_via(state: &AppState, proxy: Option<&str>) -> ResolveOutcome {
+    let mut cache: HashMap<String, Country> = {
+        let mem = state.countries.read();
+        if !mem.is_empty() {
+            mem.clone()
+        } else {
+            state.store.load(CACHE)
+        }
+    };
 
     let unknown: Vec<String> = {
         let nodes = state.nodes.read();
         let mut seen: Vec<String> = Vec::new();
         for node in nodes.iter() {
-            if !node.address.is_empty()
+            if !node.address.trim().is_empty()
                 && !cache.contains_key(&node.address)
                 && !seen.contains(&node.address)
             {
@@ -134,39 +363,85 @@ pub async fn resolve_nodes(state: &AppState) -> HashMap<String, Country> {
         seen
     };
     if unknown.is_empty() {
-        return cache;
+        return ResolveOutcome {
+            countries: cache,
+            error: None,
+        };
     }
 
-    let Ok(db) = ensure_db(state).await else {
-        return cache;
+    let db = match ensure_db_via(state, proxy).await {
+        Ok(db) => db,
+        Err(err) => {
+            return ResolveOutcome {
+                countries: cache,
+                error: Some(err.to_string()),
+            };
+        }
     };
-    // Имена резолвятся сетью, база читается с диска — обе операции не для
-    // потока интерфейса, но и не настолько долгие, чтобы городить очередь.
-    let mut resolved: Vec<(String, IpAddr)> = Vec::with_capacity(unknown.len());
+
+    let mut doh_clients: Vec<reqwest::Client> = Vec::new();
+    if let Some(p) = proxy {
+        if let Ok(client) = build_client(Some(p), RESOLVE_TIMEOUT) {
+            doh_clients.push(client);
+        }
+    }
+    if let Ok(client) = build_client(None, RESOLVE_TIMEOUT) {
+        doh_clients.push(client);
+    }
+    let doh_clients = Arc::new(doh_clients);
+    let sem = Arc::new(Semaphore::new(RESOLVE_CONCURRENCY));
+
+    let mut tasks = tokio::task::JoinSet::new();
     for address in unknown {
-        if let Some(ip) = resolve(&address).await {
-            resolved.push((address, ip));
+        let sem = sem.clone();
+        let clients = doh_clients.clone();
+        tasks.spawn(async move {
+            let _permit = sem.acquire().await.ok()?;
+            let ip = resolve(&address, &clients).await?;
+            Some((address, ip))
+        });
+    }
+
+    let mut resolved: Vec<(String, IpAddr)> = Vec::new();
+    while let Some(res) = tasks.join_next().await {
+        if let Ok(Some(pair)) = res {
+            resolved.push(pair);
         }
     }
     if resolved.is_empty() {
-        return cache;
+        return ResolveOutcome {
+            countries: cache,
+            error: None,
+        };
     }
 
     let found = tokio::task::spawn_blocking(move || lookup_all(&db, &resolved))
         .await
         .unwrap_or_default();
     if found.is_empty() {
-        return cache;
+        return ResolveOutcome {
+            countries: cache,
+            error: None,
+        };
     }
     cache.extend(found);
+    *state.countries.write() = cache.clone();
     let _ = state.store.save(CACHE, &cache);
-    cache
+    ResolveOutcome {
+        countries: cache,
+        error: None,
+    }
 }
 
 /// Разобрать базу один раз на всю пачку адресов.
-fn lookup_all(db: &std::path::Path, addresses: &[(String, IpAddr)]) -> HashMap<String, Country> {
-    let Ok(reader) = maxminddb::Reader::open_readfile(db) else {
-        return HashMap::new();
+fn lookup_all(db: &Path, addresses: &[(String, IpAddr)]) -> HashMap<String, Country> {
+    let reader = match maxminddb::Reader::open_readfile(db) {
+        Ok(reader) => reader,
+        Err(_) => {
+            // Повреждённый файл на диске не должен навсегда блокировать загрузку.
+            let _ = std::fs::remove_file(db);
+            return HashMap::new();
+        }
     };
     addresses
         .iter()
@@ -201,5 +476,60 @@ pub fn drop_legacy(state: &AppState) {
     let dir = &state.paths.config_dir;
     for stale in ["geoip.db", "geoip.json"] {
         let _ = std::fs::remove_file(dir.join(stale));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn candidate_months_handles_january_and_month_end() {
+        let jan = chrono::Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0).unwrap();
+        assert_eq!(candidate_months(jan), [(2026, 1), (2025, 12)]);
+
+        let mar_end = chrono::Utc.with_ymd_and_hms(2026, 3, 31, 0, 0, 0).unwrap();
+        assert_eq!(candidate_months(mar_end), [(2026, 3), (2026, 2)]);
+
+        let dec = chrono::Utc.with_ymd_and_hms(2026, 12, 3, 0, 0, 0).unwrap();
+        assert_eq!(candidate_months(dec), [(2026, 12), (2026, 11)]);
+    }
+
+    #[test]
+    fn public_ip_filters_fakeip_and_private_ranges() {
+        assert!(!is_public_ip("198.18.0.1".parse().unwrap()));
+        assert!(!is_public_ip("198.19.255.254".parse().unwrap()));
+        assert!(!is_public_ip("fc00::1".parse().unwrap()));
+        assert!(!is_public_ip("fd12:3456::1".parse().unwrap()));
+        assert!(!is_public_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("10.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("192.168.1.1".parse().unwrap()));
+        assert!(!is_public_ip("100.64.0.1".parse().unwrap()));
+        assert!(!is_public_ip("::ffff:198.18.0.5".parse().unwrap()));
+
+        assert!(is_public_ip("1.1.1.1".parse().unwrap()));
+        assert!(is_public_ip("95.164.10.20".parse().unwrap()));
+        assert!(is_public_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(is_public_ip("::ffff:1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn doh_parser_skips_cname_and_fakeip_records() {
+        let body = r#"{
+            "Status": 0,
+            "Answer": [
+                {"name": "a.example.", "type": 5, "data": "b.example."},
+                {"name": "b.example.", "type": 1, "data": "198.18.0.4"},
+                {"name": "b.example.", "type": 1, "data": "95.164.10.20"}
+            ]
+        }"#;
+        assert_eq!(parse_doh_ip(body), Some("95.164.10.20".parse().unwrap()));
+    }
+
+    #[test]
+    fn clean_host_unwraps_ipv6_brackets() {
+        assert_eq!(clean_host(" [2001:4860:4860::8888] "), "2001:4860:4860::8888");
+        assert_eq!(clean_host("nl.example.net"), "nl.example.net");
     }
 }

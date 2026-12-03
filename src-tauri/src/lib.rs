@@ -44,6 +44,34 @@ fn locate_xray() -> Option<PathBuf> {
     locate_binary("xray")
 }
 
+/// На macOS GUI работает без прав root, поэтому `aura-engine` для TUN-режима
+/// может запускаться как setuid-сайдкар рядом с `sing-box`.
+#[cfg(desktop)]
+fn locate_aura() -> Option<PathBuf> {
+    locate_binary("aura-engine")
+}
+
+/// Драйвер wintun для встроенного `aura-engine` на Windows.
+#[cfg(desktop)]
+pub(crate) fn locate_wintun() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("wintun.dll"));
+            }
+        }
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        candidates.push(manifest.join("binaries").join("wintun.dll"));
+        candidates.into_iter().find(|p| p.is_file())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 #[cfg(desktop)]
 fn locate_binary(stem: &str) -> Option<PathBuf> {
     let exe_name = if cfg!(windows) {
@@ -442,7 +470,7 @@ pub fn run() {
 
             let config_dir = app.path().app_config_dir()?;
             #[cfg(desktop)]
-            let state = AppState::new(config_dir, core_exe, locate_xray())?;
+            let state = AppState::new(config_dir, core_exe, locate_aura(), locate_xray())?;
             #[cfg(target_os = "android")]
             let state = AppState::new(config_dir, handle.clone())?;
 
@@ -512,6 +540,15 @@ pub fn run() {
                     if auto_connect && has_nodes {
                         let _ = commands::connect(handle).await;
                     }
+                });
+            }
+
+            // Страны серверов: база скачивается один раз, дальше всё из кэша.
+            {
+                crate::core::geoip::drop_legacy(&handle.state::<AppState>());
+                let handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    commands::refresh_countries(&handle).await;
                 });
             }
 

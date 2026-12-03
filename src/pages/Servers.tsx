@@ -20,9 +20,15 @@ import { OwnServersHead, SubscriptionCard } from "../components/SubscriptionCard
 import { Empty, Field, Modal, ToggleRow } from "../components/ui";
 import { api, errText } from "../lib/api";
 import { BALANCERS, balancerMeta, onBackup } from "../lib/balancers";
-import { latencyTier, masqueHttp2, protocolLabel, transportLabel } from "../lib/format";
+import {
+  countryName,
+  latencyTier,
+  masqueHttp2,
+  protocolLabel,
+  transportLabel,
+} from "../lib/format";
 import { applyOrder, useReorder } from "../lib/reorder";
-import { tNow, useT } from "../lib/i18n";
+import { tNow, useLang, useT } from "../lib/i18n";
 import {
   type ImportReport,
   type Network,
@@ -453,7 +459,9 @@ function ServerRows({
   onMore: (node: ServerNode) => void;
 }) {
   const t = useT();
+  const lang = useLang();
   const latency = useStore((s) => s.latency);
+  const countries = useStore((s) => s.countries);
   const selectServer = useStore((s) => s.selectServer);
   const reload = useStore((s) => s.reload);
   const toast = useStore((s) => s.toast);
@@ -487,6 +495,7 @@ function ServerRows({
     <div className="list" data-reorder-list>
       {ordered.map((node) => {
         const ms = latency[node.id];
+        const country = countries[node.address];
         const tier = latencyTier(ms);
         const held = reorder.dragging === node.id;
         return (
@@ -527,6 +536,17 @@ function ServerRows({
                   <span className="chip accent">{t("pick.nowChip")}</span>
                 )}
                 <span className="chip">{protocolLabel(node.protocol)}</span>
+                {country?.code && (
+                  <>
+                    <span
+                      className="node-country"
+                      title={countryName(country, lang) || undefined}
+                    >
+                      {country.code}
+                    </span>
+                    <span className="node-sep">·</span>
+                  </>
+                )}
                 <span className="truncate">
                   {transportLabel(node.security, node.network, node.protocol, node.alpn)}
                 </span>

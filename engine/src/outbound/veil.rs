@@ -57,7 +57,8 @@ impl Veil {
             let upstream = upstream.clone();
             Box::pin(async move { Ok(Box::new(upstream.open().await?) as BoxIo) })
         });
-        Ok(Self { tag: o.tag.clone(), client: Client::new(cfg, connector) })
+        let client = Client::new(cfg, connector).with_generation(crate::common::network_generation);
+        Ok(Self { tag: o.tag.clone(), client })
     }
 }
 

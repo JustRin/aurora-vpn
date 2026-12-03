@@ -1,14 +1,16 @@
 # aura-engine
 
-Сетевой движок Aurora VPN на Rust. Заменяет sing-box на Windows: читает тот же
-`config.json` и отдаёт тот же Clash API, поэтому приложению и балансировщику всё
-равно, какое ядро запущено. Выбор — в настройках приложения, раздел «Ядро».
+Сетевой движок Aurora VPN на Rust. Основное ядро на Windows, Linux, macOS и Android:
+читает тот же `config.json` и отдаёт тот же Clash API, поэтому приложению и
+балансировщику всё равно, какое ядро запущено. Выбор — в настройках приложения,
+раздел «Ядро» (с автоматическим откатом на sing-box/libbox для WireGuard/WARP,
+TUIC, gRPC/HTTP и multiplex).
 
-Это библиотека, и работает она **внутри процесса приложения**: отдельного exe нет, в
-диспетчере задач только `aurora-vpn.exe`. Паника в соединении остаётся внутри его
-задачи, но аварийное завершение (переполнение стека, сбой в unsafe-коде) теперь
-заберёт с собой и окно: за одно на два процесса приходится платить этим. Бинарник
-`aura-engine` — та же библиотека с командной строкой, он нужен только стенду.
+Это библиотека, и работает она **внутри процесса приложения** на Windows, Linux
+и Android (через JNI `AuraNative` + `VpnService`). На macOS, где GUI запускается
+от обычного пользователя, для TUN-режима рядом с приложением кладётся setuid-бинарник
+`aura-engine` (получает права root вместе с `sing-box` в одном системном окне).
+Тот же бинарник используется и стендом.
 
 ```bash
 npm run wintun                          # wintun.dll в src-tauri/binaries
@@ -98,9 +100,9 @@ QUIC-соединении дают 150–585 Мбит/с против 190–930 
 
 | | |
 |---|---|
-| Входы | `tun` (Windows), `mixed` (SOCKS5 с UDP, HTTP) |
-| Протоколы | VLESS (+Vision), VMess AEAD, Trojan, Shadowsocks AEAD, Hysteria2, SOCKS5, direct, block |
-| Транспорт | TCP, TLS, REALITY, WebSocket, HTTP Upgrade |
+| Входы | `tun` (Windows Wintun, Linux `/dev/net/tun`, macOS `utun`, Android `VpnService` + `smoltcp`), `mixed` (SOCKS5 с UDP, HTTP) |
+| Протоколы | VLESS (+Vision, VLESS Encryption), VMess AEAD, Trojan, Shadowsocks AEAD, Hysteria2, MASQUE, Veil, SOCKS5, direct, block |
+| Транспорт | TCP, TLS, REALITY, WebSocket, XHTTP, HTTP Upgrade |
 | UDP | XUDP (VLESS, VMess), Trojan, Shadowsocks, Hysteria2, SOCKS5 |
 | Группы | `selector`, `urltest` |
 | Правила | процесс, домен, суффикс, ключевое слово, CIDR, `.srs`, private, clash_mode, протокол, тип запроса; sniff, resolve, reject, hijack-dns |

@@ -1479,7 +1479,20 @@ async fn connect_inner(app: AppHandle) -> Result<()> {
     spawn_engine_probe(app.clone(), session);
     spawn_balancer(app.clone(), session);
     spawn_rule_set_retry(app.clone(), session, &split, &sets.available, mixed_port);
+    spawn_countries_retry(app.clone(), mixed_port);
     Ok(())
+}
+
+/// Если база стран не скачалась до подключения или часть адресов не удалось
+/// определить напрямую — повторяем уже через поднятый туннель.
+fn spawn_countries_retry(app: AppHandle, mixed_port: u16) {
+    if !geoip::has_unknown_nodes(app.state()) {
+        return;
+    }
+    tokio::spawn(async move {
+        let proxy = format!("http://127.0.0.1:{mixed_port}");
+        refresh_countries_via(&app, Some(&proxy)).await;
+    });
 }
 
 /// Гео-наборы, которые не скачались до подключения, — ещё одна попытка, уже
@@ -2228,16 +2241,17 @@ pub async fn update_server(app: AppHandle, node: ServerNode) -> Result<()> {
 }
 
 fn emit_nodes(app: &AppHandle) {
-    let resolved = {
+    let (resolved, via) = {
         let state = app.state();
         let nodes = state.nodes.read().clone();
         let _ = app.emit(Event::Nodes(nodes));
-        state.resolve_active_id()
+        (state.resolve_active_id(), warp_route(state))
     };
 
-
     let handle = app.clone();
-    tokio::spawn(async move { refresh_countries(&handle).await });
+    tokio::spawn(async move {
+        refresh_countries_via(&handle, via.as_deref()).await;
+    });
 
     let changed = {
         let state = app.state();
@@ -2260,9 +2274,22 @@ fn emit_subs(app: &AppHandle) {
 
 
 pub async fn refresh_countries(app: &AppHandle) {
-    let countries = geoip::resolve_nodes(app.state()).await;
-    if !countries.is_empty() {
-        app.emit(Event::Countries(countries));
+    let via = warp_route(app.state());
+    refresh_countries_via(app, via.as_deref()).await;
+}
+
+pub async fn refresh_countries_via(app: &AppHandle, proxy: Option<&str>) {
+    // Уже закэшированное отдаём сразу, не дожидаясь сети для новых адресов.
+    let cached = app.state().countries.read().clone();
+    if !cached.is_empty() {
+        app.emit(Event::Countries(cached));
+    }
+    let outcome = geoip::resolve_nodes_via(app.state(), proxy).await;
+    if let Some(err) = outcome.error {
+        log_line(app, "warn", err);
+    }
+    if !outcome.countries.is_empty() {
+        app.emit(Event::Countries(outcome.countries));
     }
 }
 

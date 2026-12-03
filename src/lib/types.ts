@@ -105,6 +105,7 @@ export interface ServerNode {
 
 export type TunnelMode = "tun" | "systemProxy";
 export type TunStack = "mixed" | "system" | "gvisor";
+export type CoreEngine = "sing-box" | "aura";
 
 // The shipped languages live next to the dictionaries; re-exported here so the
 // settings shape below still reads as one piece. `import type` is erased, so
@@ -116,6 +117,7 @@ export interface Settings {
   /** `system` follows the OS locale; mirrored to Rust for the tray menu. */
   language: LangChoice;
   tunnelMode: TunnelMode;
+  coreEngine: CoreEngine;
   mixedPort: number;
   clashPort: number;
   allowLan: boolean;
@@ -286,6 +288,17 @@ export interface ResourceGroup {
 
 export type LatencyMap = Record<string, number | null>;
 
+/** Страна сервера из офлайн-базы DB-IP. */
+export interface Country {
+  /** Двухбуквенный код ISO 3166-1 alpha-2 в верхнем регистре: «NL». */
+  code: string;
+  ru: string;
+  en: string;
+}
+
+/** Адрес узла (`node.address`) → страна. */
+export type CountryMap = Record<string, Country>;
+
 export interface Snapshot {
   settings: Settings;
   nodes: ServerNode[];
@@ -294,6 +307,7 @@ export interface Snapshot {
   status: Status;
   traffic: Traffic;
   latency: LatencyMap;
+  countries: CountryMap;
   activeId: string;
   coreVersion: string;
   autostart: AutostartMode;

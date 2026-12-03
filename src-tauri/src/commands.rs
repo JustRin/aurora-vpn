@@ -16,6 +16,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::core::balancer::{self, Brain, Reason, Step};
 use crate::core::clash::ClashApi;
 use crate::core::config::{self, BuildInput, TAG_PROXY};
+use crate::core::geoip::{self, Country};
 use crate::core::log::LogLine;
 use crate::core::ruleset;
 #[cfg(not(target_os = "android"))]
@@ -25,6 +26,8 @@ use crate::free;
 use crate::link;
 use crate::model::{Protocol, ServerNode};
 use crate::qr;
+#[cfg(target_os = "android")]
+use crate::settings::CoreEngine;
 use crate::settings::{Balancer, Settings, SplitConfig, Subscription, TunnelMode};
 use crate::state::{AppState, ConnState, Link, Status, Traffic};
 use crate::sys::autostart::{self, AutostartMode};
@@ -37,6 +40,7 @@ pub const EVT_LOG: &str = "app://log";
 pub const EVT_NODES: &str = "app://nodes";
 pub const EVT_SUBS: &str = "app://subscriptions";
 pub const EVT_LATENCY: &str = "app://latency";
+pub const EVT_COUNTRIES: &str = "app://countries";
 pub const EVT_UPDATE_PROGRESS: &str = "app://update-progress";
 
 // ---------------------------------------------------------------- payloads
@@ -51,6 +55,7 @@ pub struct Snapshot {
     status: Status,
     traffic: Traffic,
     latency: HashMap<String, Option<u32>>,
+    countries: HashMap<String, Country>,
     active_id: String,
     core_version: String,
     /// Read back from the OS, not from settings — the user may have removed the
@@ -111,13 +116,82 @@ fn set_status(app: &AppHandle, mutate: impl FnOnce(&mut Status)) {
 fn tun_allowed(state: &AppState) -> bool {
     #[cfg(not(target_os = "android"))]
     {
-        elevate::tun_allowed(state.core.lock().exe())
+        let core = state.core.lock();
+        #[cfg(target_os = "macos")]
+        {
+            elevate::tun_allowed(core.exe())
+                || core.aura_exe().is_some_and(elevate::core_has_root)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            elevate::tun_allowed(core.exe())
+        }
     }
     #[cfg(target_os = "android")]
     {
         let _ = state;
         elevate::is_elevated()
     }
+}
+
+/// Запущен ли (или выбран на это подключение) наш движок Aura.
+fn core_runs_aura(state: &AppState) -> bool {
+    #[cfg(not(target_os = "android"))]
+    {
+        state.core.lock().engine() == crate::core::process::Engine::Aura
+    }
+    #[cfg(target_os = "android")]
+    {
+        state.core.lock().engine() == CoreEngine::Aura
+    }
+}
+
+/// Поставить в супервизор ядро из настроек и сообщить в журнал, если пришлось
+/// откатиться на sing-box.
+fn choose_core_engine(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if let Some(reason) = state.sync_core_engine() {
+        log_line(app, "warn", reason);
+    }
+}
+
+/// Aura — ядро по умолчанию, но часть протоколов он пока не везёт (WireGuard/WARP,
+/// TUIC, транспорты gRPC и HTTP, мультиплекс). Если выбранный узел или слой WARP
+/// попал в заглушки, на это подключение переключаемся на sing-box; настройка
+/// пользователя при этом не меняется.
+fn fall_back_from_aura(app: &AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    if !core_runs_aura(&state) {
+        return false;
+    }
+    let active = state.resolve_active_id();
+    // Veil без Aura работает только через сайдкар, но на Aura он нативен.
+    if state.nodes.read().iter().any(|n| n.id == active && n.needs_aura()) {
+        return false;
+    }
+    let Ok(skipped) = aura_engine::check(&state.paths.config_file) else {
+        return false;
+    };
+    let active_tag = state.tags.read().get(&active).cloned();
+    let Some((tag, reason)) = skipped
+        .iter()
+        .find(|(tag, _)| Some(tag) == active_tag.as_ref() || tag == config::TAG_WARP)
+    else {
+        return false;
+    };
+    #[cfg(not(target_os = "android"))]
+    state
+        .core
+        .lock()
+        .use_engine(crate::core::process::Engine::SingBox, crate::locate_wintun());
+    #[cfg(target_os = "android")]
+    state.core.lock().use_engine(CoreEngine::SingBox);
+    log_line(
+        app,
+        "warn",
+        format!("«{tag}»: {reason} — это подключение идёт через sing-box"),
+    );
+    true
 }
 
 fn now_ms() -> i64 {
@@ -280,25 +354,34 @@ fn warn_about_awg_core(app: &AppHandle) {
 /// knocks without the password those listeners require.
 #[cfg(target_os = "android")]
 fn start_xray_if_needed(app: &AppHandle) -> Result<HashMap<String, u16>> {
-    let nodes = {
-        let state = app.state::<AppState>();
-        let nodes = effective_nodes(&state);
-        nodes
-    };
+    let state = app.state::<AppState>();
+    // Когда основным ядром идёт Aura, Veil и XHTTP/MASQUE/VLESS-Enc встроены
+    // в него нативно — отдельный сайдкар `core/veil.rs` не нужен.
+    if core_runs_aura(&state) {
+        crate::core::veil::stop(app);
+        return Ok(HashMap::new());
+    }
+    let nodes = effective_nodes(&state);
     crate::core::veil::start(app, &nodes)
 }
 
 /// The second engines of a desktop run: Xray for the nodes only it speaks and
-/// aura-engine for Veil. Veil's ports go into the document but not into
-/// `xray_ports`, whose probe knocks without the password those listeners need.
+/// aura-engine for Veil. When Aura itself is the primary core, it speaks XHTTP,
+/// VLESS Encryption, MASQUE and Veil natively so neither sidecar is needed.
 #[cfg(not(target_os = "android"))]
 fn start_xray_if_needed(app: &AppHandle) -> Result<HashMap<String, u16>> {
+    let state = app.state::<AppState>();
+    if core_runs_aura(&state) {
+        if let Some(engine) = state.xray.lock().as_mut() {
+            engine.stop();
+        }
+        state.xray_ports.write().clear();
+        state.xray_rejected.write().clear();
+        crate::core::veil::stop(app);
+        return Ok(HashMap::new());
+    }
     let mut ports = start_xray(app)?;
-    let nodes = {
-        let state = app.state::<AppState>();
-        let nodes = effective_nodes(&state);
-        nodes
-    };
+    let nodes = effective_nodes(&state);
     ports.extend(crate::core::veil::start(app, &nodes)?);
     Ok(ports)
 }
@@ -456,21 +539,25 @@ fn build_document(
     let xray_exe: Option<std::path::PathBuf> = None;
     let warp_chain = warp_chain_node(state);
 
-    config::build(&BuildInput {
-        nodes: &nodes,
-        active_id: &active_id,
-        settings: &settings,
-        split: &split,
-        clash_secret,
-        cache_path: &state.paths.cache_file,
-        xray_ports,
-        xray_exe: xray_exe.as_deref(),
-        rule_sets,
-        rule_set_dir: &state.paths.rule_set_dir,
-        warp_chain: warp_chain.as_ref(),
-        #[cfg(target_os = "android")]
-        log_file: &state.paths.log_file,
-    })
+    let aura_native = core_runs_aura(state);
+    config::build_for(
+        &BuildInput {
+            nodes: &nodes,
+            active_id: &active_id,
+            settings: &settings,
+            split: &split,
+            clash_secret,
+            cache_path: &state.paths.cache_file,
+            xray_ports,
+            xray_exe: xray_exe.as_deref(),
+            rule_sets,
+            rule_set_dir: &state.paths.rule_set_dir,
+            warp_chain: warp_chain.as_ref(),
+            #[cfg(target_os = "android")]
+            log_file: &state.paths.log_file,
+        },
+        aura_native,
+    )
 }
 
 /// Render the current model into a sing-box document and remember the tag map.
@@ -1246,6 +1333,9 @@ fn spawn_balancer(app: AppHandle, session: u64) {
 #[tauri::command]
 pub async fn get_snapshot(app: AppHandle) -> Result<Snapshot> {
     let state = app.state::<AppState>();
+    if state.status.read().state != ConnState::Connected {
+        let _ = state.sync_core_engine();
+    }
     let core_version = {
         let core = state.core.lock();
         core.version().unwrap_or_else(|_| "недоступно".into())
@@ -1267,6 +1357,7 @@ pub async fn get_snapshot(app: AppHandle) -> Result<Snapshot> {
         status: state.status.read().clone(),
         traffic: *state.traffic.read(),
         latency: state.latency.read().clone(),
+        countries: state.countries.read().clone(),
         active_id: state.resolve_active_id(),
         core_version,
         autostart: autostart::current(),
@@ -1326,6 +1417,8 @@ async fn connect_inner(app: AppHandle) -> Result<()> {
     #[cfg(target_os = "android")]
     crate::core::android::prepare(&app).await?;
 
+    choose_core_engine(&app);
+
     let resolved_active = {
         let state = app.state::<AppState>();
         state.resolve_active_id()
@@ -1382,6 +1475,12 @@ async fn connect_inner(app: AppHandle) -> Result<()> {
 
         let state = app.state::<AppState>();
         build_and_write(&state, &xray_ports, &sets.available)?;
+        // Узел, который Aura пока не везёт: документ пересобирается под
+        // sing-box/libbox (для Xray/Veil при необходимости поднимаются сайдкары).
+        if fall_back_from_aura(&app) {
+            let xray_ports = start_xray_if_needed(&app)?;
+            build_and_write(&state, &xray_ports, &sets.available)?;
+        }
 
         let config_path = state.paths.config_file.clone();
         let pid_path = state.paths.pid_file.clone();
@@ -1490,7 +1589,28 @@ async fn attach_session(
     spawn_traffic_poller(app.clone(), session);
     spawn_engine_probe(app.clone(), session);
     spawn_balancer(app.clone(), session);
+    spawn_countries_retry(app.clone(), mixed_port);
     Ok(())
+}
+
+/// Если база стран не скачалась до подключения или часть адресов не удалось
+/// определить напрямую — повторяем уже через поднятый туннель.
+fn spawn_countries_retry(app: AppHandle, mixed_port: u16) {
+    let missing = {
+        let state = app.state::<AppState>();
+        geoip::has_unknown_nodes(&state)
+    };
+    if !missing {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let proxy = {
+            let state = app.state::<AppState>();
+            let settings = state.settings.read().clone();
+            config::local_proxy_url(&Settings { mixed_port, ..settings }, &route_secret(&state))
+        };
+        refresh_countries_via(&app, Some(&proxy)).await;
+    });
 }
 
 /// Гео-наборы, которые не скачались до подключения, — ещё одна попытка, уже
@@ -1617,6 +1737,15 @@ pub async fn adopt_running_tunnel(app: &AppHandle) -> bool {
     let Some(snapshot) = snapshot.filter(|s| s.running) else {
         return false;
     };
+    {
+        let state = app.state::<AppState>();
+        let running_engine = if snapshot.engine == "sing-box" {
+            CoreEngine::SingBox
+        } else {
+            CoreEngine::Aura
+        };
+        state.core.lock().use_engine(running_engine);
+    }
 
     // Документ, с которым живёт ядро, и его секрет для панели.
     let (config_path, clash_port) = {
@@ -1896,9 +2025,14 @@ pub async fn set_active_server(app: AppHandle, id: String) -> Result<bool> {
         }
         let tag = state.tags.read().get(&id).cloned();
         let api = state.clash.read().clone();
-        let need_reconnect = connected
-            && (tag.is_none()
-                || (selected.needs_xray() && !state.xray_ports.read().contains_key(&id)));
+        let aura_active = core_runs_aura(&state);
+        let engine_mismatch = if aura_active {
+            !selected.aura_supports()
+        } else {
+            (selected.needs_xray() && !state.xray_ports.read().contains_key(&id))
+                || (selected.needs_aura() && state.veil.lock().is_none())
+        };
+        let need_reconnect = connected && (tag.is_none() || engine_mismatch);
         (api, tag, old_tag, turned_off, need_reconnect)
     };
 
@@ -2388,12 +2522,17 @@ pub async fn reorder_subscriptions(app: AppHandle, ids: Vec<String>) -> Result<(
 }
 
 fn emit_nodes(app: &AppHandle) {
-    let resolved = {
+    let (resolved, via) = {
         let state = app.state::<AppState>();
         let nodes = state.nodes.read().clone();
         let _ = app.emit(EVT_NODES, nodes);
-        state.resolve_active_id()
+        (state.resolve_active_id(), warp_route(&state))
     };
+
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        refresh_countries_via(&handle, via.as_deref()).await;
+    });
 
     // The list just changed: it may have gained its first node, or lost the one
     // that was pinned. The core resolves this on its own when connecting, so
@@ -2408,6 +2547,25 @@ fn emit_nodes(app: &AppHandle) {
     };
     if changed {
         emit_status(app);
+    }
+}
+
+pub async fn refresh_countries(app: &AppHandle) {
+    let via = {
+        let state = app.state::<AppState>();
+        warp_route(&state)
+    };
+    refresh_countries_via(app, via.as_deref()).await;
+}
+
+pub async fn refresh_countries_via(app: &AppHandle, proxy: Option<&str>) {
+    let state = app.state::<AppState>();
+    let outcome = geoip::resolve_nodes_via(&state, proxy).await;
+    if let Some(err) = outcome.error {
+        log_line(app, "warn", err);
+    }
+    if !outcome.countries.is_empty() {
+        let _ = app.emit(EVT_COUNTRIES, outcome.countries);
     }
 }
 
@@ -3124,6 +3282,10 @@ pub async fn clear_logs(app: AppHandle) -> Result<()> {
 #[tauri::command]
 pub async fn preview_config(app: AppHandle) -> Result<String> {
     let state = app.state::<AppState>();
+    if state.status.read().state != ConnState::Connected {
+        let _ = state.sync_core_engine();
+    }
+    let aura_native = core_runs_aura(&state);
     let nodes = nodes_for_core(&state)?;
     let settings = state.settings.read().clone();
     let split = state.split.read().clone();
@@ -3132,11 +3294,15 @@ pub async fn preview_config(app: AppHandle) -> Result<String> {
     // Preview the shape the tunnel would take, including the Xray hand-off, so
     // a bug report shows what the engines actually receive.
     #[cfg(not(target_os = "android"))]
-    let xray_built = xray::build(
-        &nodes,
-        xray::DEFAULT_BASE_PORT,
-        xray::log_level(&settings.log_level),
-    )?;
+    let xray_built = if aura_native {
+        None
+    } else {
+        xray::build(
+            &nodes,
+            xray::DEFAULT_BASE_PORT,
+            xray::log_level(&settings.log_level),
+        )?
+    };
     #[cfg(not(target_os = "android"))]
     let xray_ports = xray_built
         .as_ref()
@@ -3150,22 +3316,25 @@ pub async fn preview_config(app: AppHandle) -> Result<String> {
     #[cfg(target_os = "android")]
     let xray_exe: Option<std::path::PathBuf> = None;
 
-    let built = config::build(&BuildInput {
-        nodes: &nodes,
-        active_id: &active_id,
-        settings: &settings,
-        split: &split,
-        clash_secret: "<hidden>",
-        cache_path: &state.paths.cache_file,
-        xray_ports: &xray_ports,
-        xray_exe: xray_exe.as_deref(),
-        // Preview what the current cache allows, not an optimistic view of it.
-        rule_sets: &cached_rule_sets(&state.paths.rule_set_dir, &split),
-        rule_set_dir: &state.paths.rule_set_dir,
-        warp_chain: warp_chain_node(&state).as_ref(),
-        #[cfg(target_os = "android")]
-        log_file: &state.paths.log_file,
-    })?;
+    let built = config::build_for(
+        &BuildInput {
+            nodes: &nodes,
+            active_id: &active_id,
+            settings: &settings,
+            split: &split,
+            clash_secret: "<hidden>",
+            cache_path: &state.paths.cache_file,
+            xray_ports: &xray_ports,
+            xray_exe: xray_exe.as_deref(),
+            // Preview what the current cache allows, not an optimistic view of it.
+            rule_sets: &cached_rule_sets(&state.paths.rule_set_dir, &split),
+            rule_set_dir: &state.paths.rule_set_dir,
+            warp_chain: warp_chain_node(&state).as_ref(),
+            #[cfg(target_os = "android")]
+            log_file: &state.paths.log_file,
+        },
+        aura_native,
+    )?;
 
     #[allow(unused_mut)]
     let mut text = serde_json::to_string_pretty(&built.json)?;
@@ -3431,14 +3600,16 @@ fn installed_core_path(core: &std::path::Path) -> std::path::PathBuf {
 /// the downloaded package through Gatekeeper, which is what used to make the
 /// unsigned .pkg a two-step affair in the Installer app.
 #[cfg(target_os = "macos")]
-fn install_pkg(pkg: &std::path::Path, regrant: Option<std::path::PathBuf>) -> Result<()> {
+fn install_pkg(pkg: &std::path::Path, regrant: Vec<std::path::PathBuf>) -> Result<()> {
     let mut script = format!(
         "/usr/sbin/installer -pkg {} -target /",
         elevate::shell_quote(&pkg.to_string_lossy())
     );
-    if let Some(core) = regrant {
+    for core in regrant {
         let core = elevate::shell_quote(&core.to_string_lossy());
-        script.push_str(&format!(" && chown root:admin {core} && chmod 4750 {core}"));
+        script.push_str(&format!(
+            " && (test ! -f {core} || (chown root:admin {core} && chmod 4750 {core}))"
+        ));
     }
     elevate::run_as_root(&script).map(|_| ())
 }
@@ -3571,20 +3742,31 @@ pub async fn install_update(app: AppHandle, url: String) -> Result<()> {
     {
         // Same order as Windows: the session comes down first, so the adapter
         // and the engines are released before the bundle under them changes.
-        let (was_connected, core, had_root) = {
+        let (was_connected, regrant) = {
             let state = app.state::<AppState>();
             let connected = state.status.read().state == ConnState::Connected;
-            let core = state.core.lock().exe().to_path_buf();
-            let had_root = elevate::core_has_root(&core);
-            (connected, core, had_root)
+            let core_lock = state.core.lock();
+            let sb = core_lock.exe().to_path_buf();
+            let aura = core_lock.aura_exe().map(|p| p.to_path_buf());
+            let had_root = elevate::core_has_root(&sb)
+                || aura.as_deref().is_some_and(elevate::core_has_root);
+            let mut list = Vec::new();
+            if had_root {
+                list.push(installed_core_path(&sb));
+                list.push(
+                    std::path::Path::new(INSTALLED_APP)
+                        .join("Contents")
+                        .join("MacOS")
+                        .join("aura-engine"),
+                );
+            }
+            (connected, list)
         };
         shutdown(&app, "");
 
         // The password dialog blocks until answered, hence the dedicated thread.
         let pkg = path.clone();
-        let installed = tauri::async_runtime::spawn_blocking(move || {
-            install_pkg(&pkg, had_root.then(|| installed_core_path(&core)))
-        })
+        let installed = tauri::async_runtime::spawn_blocking(move || install_pkg(&pkg, regrant))
         .await
         .map_err(|e| AppError::msg(format!("не удалось запустить установку: {e}")))?;
         let _ = std::fs::remove_file(&path);
@@ -3703,15 +3885,22 @@ pub async fn is_elevated() -> Result<bool> {
 pub async fn grant_core_root(app: AppHandle) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        let core = {
+        let cores = {
             let state = app.state::<AppState>();
-            let path = state.core.lock().exe().to_path_buf();
-            path
+            let core = state.core.lock();
+            let mut list = vec![core.exe().to_path_buf()];
+            if let Some(aura) = core.aura_exe() {
+                list.push(aura.to_path_buf());
+            }
+            list
         };
         // The password dialog blocks until answered; keep it off the runtime.
-        tauri::async_runtime::spawn_blocking(move || elevate::grant_core_root(&core))
-            .await
-            .map_err(|e| AppError::msg(format!("не удалось выдать права ядру: {e}")))??;
+        tauri::async_runtime::spawn_blocking(move || {
+            let refs: Vec<&std::path::Path> = cores.iter().map(std::path::PathBuf::as_path).collect();
+            elevate::grant_core_root(&refs)
+        })
+        .await
+        .map_err(|e| AppError::msg(format!("не удалось выдать права ядру: {e}")))??;
         set_status(&app, |s| s.elevated = true);
         Ok(())
     }
@@ -3830,7 +4019,7 @@ mod tests {
         // незаметно отправить следующее подключение на другой сервер.
         let dir = std::env::temp_dir().join("aurora-pin-active-tauri");
         let _ = std::fs::remove_dir_all(&dir);
-        let state = crate::state::AppState::new(dir.clone(), "sing-box".into(), None).unwrap();
+        let state = crate::state::AppState::new(dir.clone(), "sing-box".into(), None, None).unwrap();
         *state.nodes.write() = vec![section_node("A", Some("s1")), section_node("B", Some("s2"))];
         *state.active_id.write() = "исчезнувший".into();
 

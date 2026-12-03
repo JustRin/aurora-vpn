@@ -293,7 +293,32 @@ fn rule_set(tag: &str, dir: &Path) -> Value {
     })
 }
 
+/// Частные и локальные подсети, исключаемые из маршрутов TUN:
+/// шлюз роутера, LAN, DHCP/mDNS остаются напрямую на Wi-Fi/Ethernet, чтобы
+/// Android и ОС не теряли локальную сеть при работе VPN.
+/// 172.19.0.0/16 намеренно не исключена — там живёт сам TUN (`172.19.0.1/30` и DNS `172.19.0.2`).
+const LAN_EXCLUDE_V4: [&str; 10] = [
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    "172.16.0.0/15",
+    "172.18.0.0/16",
+    "172.20.0.0/14",
+    "172.24.0.0/13",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "255.255.255.255/32",
+];
+
+/// Link-local и multicast IPv6 (`fc00::/7` не исключаем, там живёт TUN `fdfe:dcba:9876::1/126`).
+const LAN_EXCLUDE_V6: [&str; 2] = ["fe80::/10", "ff00::/8"];
+
+#[allow(dead_code)]
 pub fn build(input: &BuildInput) -> Result<BuiltConfig> {
+    build_for(input, false)
+}
+
+pub fn build_for(input: &BuildInput, aura_native: bool) -> Result<BuiltConfig> {
     let BuildInput {
         nodes,
         active_id,
@@ -319,7 +344,7 @@ pub fn build(input: &BuildInput) -> Result<BuiltConfig> {
     let tunnel_mode = settings.tunnel_mode;
 
     // Only worth emitting when the second engine is actually dialling something.
-    let xray_bypass = match (xray_ports.is_empty(), *xray_exe) {
+    let xray_bypass = match (aura_native || xray_ports.is_empty(), *xray_exe) {
         (false, Some(exe)) => Some(exe),
         _ => None,
     };
@@ -370,12 +395,16 @@ pub fn build(input: &BuildInput) -> Result<BuiltConfig> {
 
     // MASQUE has no sing-box form at all: without the Xray engine (Android has
     // none) the node is left out, not rendered into a type the core would
-    // refuse along with the whole document.
+    // refuse along with the whole document. В aura-engine MASQUE и Veil встроены нативно.
     let runnable: Vec<&ServerNode> = nodes
         .iter()
-        .filter(|n| n.protocol != crate::model::Protocol::Masque || xray_ports.contains_key(&n.id))
-        // Veil тоже: без входа движка Aura sing-box отверг бы весь документ.
-        .filter(|n| !n.needs_aura() || xray_ports.contains_key(&n.id))
+        .filter(|n| {
+            n.protocol != crate::model::Protocol::Masque
+                || aura_native
+                || xray_ports.contains_key(&n.id)
+        })
+        // Veil тоже: без нативного Aura или входа сайдкара sing-box отверг бы документ.
+        .filter(|n| !n.needs_aura() || aura_native || xray_ports.contains_key(&n.id))
         .collect();
     if runnable.is_empty() {
         return Err(AppError::msg(
@@ -415,8 +444,8 @@ pub fn build(input: &BuildInput) -> Result<BuiltConfig> {
             endpoints.push(node.to_endpoint(&tag, TAG_DNS_DIRECT, None));
         } else {
             let outbound = match xray_ports.get(&node.id) {
-                // Вход движка Veil под паролем: см. core/veil.rs.
-                Some(port) if node.needs_aura() => json!({
+                // Вход движка Veil под паролем: см. core/veil.rs (только при sing-box).
+                Some(port) if !aura_native && node.needs_aura() => json!({
                     "type": "socks",
                     "tag": tag,
                     "server": "127.0.0.1",
@@ -425,14 +454,14 @@ pub fn build(input: &BuildInput) -> Result<BuiltConfig> {
                     "username": crate::core::veil::PROXY_USER,
                     "password": clash_secret
                 }),
-                Some(port) => json!({
+                Some(port) if !aura_native => json!({
                     "type": "socks",
                     "tag": tag,
                     "server": "127.0.0.1",
                     "server_port": port,
                     "version": "5"
                 }),
-                None => node.to_outbound(&tag, TAG_DNS_DIRECT),
+                _ => node.to_outbound_for(&tag, TAG_DNS_DIRECT, aura_native),
             };
             outbounds.push(outbound);
         }
@@ -702,6 +731,13 @@ pub fn build(input: &BuildInput) -> Result<BuiltConfig> {
             "strict_route": settings.strict_route,
             "stack": settings.tun_stack.as_str()
         });
+        if split.bypass_private {
+            let mut exclude: Vec<&str> = LAN_EXCLUDE_V4.to_vec();
+            if settings.ipv6 {
+                exclude.extend_from_slice(&LAN_EXCLUDE_V6);
+            }
+            tun["route_exclude_address"] = json!(exclude);
+        }
         // Per-app split tunnelling happens at the TUN device itself: libbox
         // passes these lists to VpnService.Builder, so excluded apps never
         // enter the tunnel at all. `AppRule.path` carries the package name.
@@ -1788,5 +1824,56 @@ mod tests {
         assert_eq!(cfg["route"]["final"], json!(TAG_PROXY));
         let selector = tagged(&cfg, "outbounds", TAG_PROXY).unwrap();
         assert!(selector["outbounds"].as_array().unwrap().contains(&json!("0-WARP")));
+    }
+
+    #[test]
+    fn tun_excludes_lan_subnets_without_excluding_its_own_address() {
+        let mut settings = Settings::default();
+        settings.ipv6 = true;
+        let cfg = build_full(settings, SplitConfig::default(), HashMap::new(), HashSet::new());
+        let tun = tagged(&cfg, "inbounds", "tun-in").expect("tun-in");
+        let excluded: Vec<&str> = tun["route_exclude_address"]
+            .as_array()
+            .expect("route_exclude_address")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(excluded.contains(&"192.168.0.0/16"));
+        assert!(excluded.contains(&"10.0.0.0/8"));
+        assert!(excluded.contains(&"fe80::/10"));
+        // 172.19.0.1/30 (TUN) и 172.19.0.2 (DNS hijack) не должны попасть в исключения.
+        assert!(!excluded.contains(&"172.16.0.0/12"));
+        assert!(!excluded.contains(&"172.19.0.0/16"));
+        assert!(!excluded.contains(&"fc00::/7"));
+    }
+
+    #[test]
+    fn aura_native_renders_masque_and_veil_without_sidecar_ports() {
+        let mut veil = node("Veil", "v");
+        veil.protocol = Protocol::Veil;
+        veil.password = "pw".into();
+        veil.path = "/api/v1/sync".into();
+        let nodes = vec![masque_node("MASQUE", "m"), veil];
+        let settings = Settings::default();
+        let split = SplitConfig::default();
+        let built = build_for(
+            &BuildInput {
+                nodes: &nodes,
+                active_id: "m",
+                settings: &settings,
+                split: &split,
+                clash_secret: "s",
+                cache_path: &PathBuf::from("c.db"),
+                xray_ports: &HashMap::new(),
+                xray_exe: None,
+                rule_sets: &HashSet::new(),
+                rule_set_dir: &PathBuf::from("rules"),
+                warp_chain: None,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(tagged(&built.json, "outbounds", "0-MASQUE").unwrap()["type"], json!("masque"));
+        assert_eq!(tagged(&built.json, "outbounds", "1-Veil").unwrap()["type"], json!("veil"));
     }
 }

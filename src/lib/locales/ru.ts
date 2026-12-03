@@ -77,6 +77,9 @@ export const ru = {
   "set.tunNeedsAdmin.mac":
     "Ядру ещё не выданы права root, поэтому режим TUN недоступен. macOS спросит пароль администратора один раз; другой способ — запустить приложение из терминала:",
 
+  "set.coreEngine": "Движок",
+  "set.coreEngineHint":
+    "Aura — встроенный движок на Rust (меньше памяти, нативные Veil, XHTTP, MASQUE и VLESS Encryption). Для WireGuard/WARP и TUIC автоматически подхватит sing-box.",
   "set.tunSection": "Параметры TUN",
   "set.tunStack": "Сетевой стек",
   "set.tunStackHint":
@@ -189,6 +192,8 @@ export const ru = {
   "set.aboutSection": "О приложении",
   "set.appVersion": "Версия приложения",
   "set.coreVersion": "Ядро",
+  "set.countryData": "Данные о странах",
+  "set.countrySource": "IP Geolocation by DB-IP (CC BY 4.0)",
 
   "set.statsSection": "Статистика",
   "set.statsRetention": "Хранение истории",

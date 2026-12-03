@@ -19,6 +19,7 @@ import {
   ELEVATION_REQUIRED,
   type AutostartMode,
   type Balancer,
+  type CoreEngine,
   type LangChoice,
   type ResourceGroup,
   type StorageInfo,
@@ -165,6 +166,24 @@ export function Settings() {
 
       {tab === "core" && (
         <>
+          <div className="section-title">{t("set.coreEngine")}</div>
+          <div className="card">
+            <div className="toggle-row stack">
+              <div className="grow">
+                <div className="toggle-label">{t("set.coreEngine")}</div>
+                <div className="toggle-desc">{t("set.coreEngineHint")}</div>
+              </div>
+              <Segmented<CoreEngine>
+                value={settings.coreEngine ?? "aura"}
+                onChange={(coreEngine) => void save({ coreEngine })}
+                options={[
+                  { value: "aura", label: "Aura" },
+                  { value: "sing-box", label: "sing-box" },
+                ]}
+              />
+            </div>
+          </div>
+
           {/* Android has exactly one tunnel — VpnService; there is nothing to choose. */}
           {!IS_ANDROID && (
             <>
@@ -220,19 +239,21 @@ export function Settings() {
               <div className="section-title">{t("set.tunSection")}</div>
               <div className="card">
                 <div className="grid-2">
-                  <Field label={t("set.tunStack")} hint={t("set.tunStackHint")}>
-                    <select
-                      className="select"
-                      value={settings.tunStack}
-                      onChange={(e) =>
-                        void save({ tunStack: e.target.value as TunStack })
-                      }
-                    >
-                      <option value="mixed">{t("set.tunStackMixed")}</option>
-                      <option value="system">system</option>
-                      <option value="gvisor">gvisor</option>
-                    </select>
-                  </Field>
+                  {(settings.coreEngine ?? "aura") === "sing-box" && (
+                    <Field label={t("set.tunStack")} hint={t("set.tunStackHint")}>
+                      <select
+                        className="select"
+                        value={settings.tunStack}
+                        onChange={(e) =>
+                          void save({ tunStack: e.target.value as TunStack })
+                        }
+                      >
+                        <option value="mixed">{t("set.tunStackMixed")}</option>
+                        <option value="system">system</option>
+                        <option value="gvisor">gvisor</option>
+                      </select>
+                    </Field>
+                  )}
                   <Field label="MTU" hint={t("set.mtuHint")}>
                     <input
                       className="input"
@@ -669,6 +690,15 @@ export function Settings() {
               </div>
               <span className="mono truncate" title={coreVersion}>
                 {coreVersion || t("side.noCore")}
+              </span>
+            </div>
+            {/* Лицензия базы стран (CC BY 4.0) требует указать источник. */}
+            <div className="toggle-row">
+              <div className="grow">
+                <div className="toggle-label">{t("set.countryData")}</div>
+              </div>
+              <span className="mono truncate" title={t("set.countrySource")}>
+                {t("set.countrySource")}
               </span>
             </div>
           </div>

@@ -50,8 +50,23 @@ pub struct Options {
     pub config: PathBuf,
     /// Где лежит wintun.dll; `None` — рядом с исполняемым файлом.
     pub wintun: Option<PathBuf>,
+    /// Android: файловый дескриптор TUN, выданный `VpnService.Builder.establish()`.
+    pub tun_fd: Option<i32>,
     /// Куда писать журнал; `None` — в stdout.
     pub log: Option<LogSink>,
+}
+
+/// Уведомить движок о смене физической сети (Wi-Fi ↔ мобильная, новый роутер):
+/// пулы DNS, Hysteria2, Veil, кэш DNS и подвисшие соединения мгновенно сбрасываются.
+pub fn notify_network_change() {
+    engine::on_network_change();
+}
+
+/// Суммарный трафик и число живых соединений работающего движка (для виджетов Android).
+pub fn stats_snapshot() -> (u64, u64, usize) {
+    engine::try_global()
+        .map(|ctx| ctx.tracker.counters())
+        .unwrap_or((0, 0, 0))
 }
 
 pub struct Engine {
@@ -112,9 +127,10 @@ fn start_inner(options: Options) -> Result<Engine, String> {
     // Отдельный поток: приложение зовёт нас из своего рантайма, а block_on внутри
     // чужого рантайма запрещён.
     let wintun = options.wintun.clone();
+    let tun_fd = options.tun_fd;
     let booted = std::thread::scope(|scope| {
         scope
-            .spawn(|| runtime.block_on(boot(cfg, wintun)))
+            .spawn(|| runtime.block_on(boot(cfg, wintun, tun_fd)))
             .join()
             .unwrap_or_else(|_| Err("паника при запуске ядра".to_string()))
     });
@@ -130,7 +146,11 @@ fn start_inner(options: Options) -> Result<Engine, String> {
     }
 }
 
-async fn boot(cfg: config::Config, wintun: Option<PathBuf>) -> Result<Option<inbound::tun::TunHandle>, String> {
+async fn boot(
+    cfg: config::Config,
+    wintun: Option<PathBuf>,
+    tun_fd: Option<i32>,
+) -> Result<Option<inbound::tun::TunHandle>, String> {
     let (ctx, skipped) = engine::build(&cfg)?;
     for (tag, reason) in &skipped {
         warn!("outbound", "{tag}: {reason}");
@@ -154,10 +174,16 @@ async fn boot(cfg: config::Config, wintun: Option<PathBuf>) -> Result<Option<inb
             }
             "tun" => {
                 let exempt = cfg.direct_process_paths();
-                let handle =
-                    inbound::tun::start(inbound, ctx.clone(), cfg.route.auto_detect_interface, wintun.as_deref(), &exempt)
-                        .await
-                    .map_err(|e| format!("tun: {e}"))?;
+                let handle = inbound::tun::start(
+                    inbound,
+                    ctx.clone(),
+                    cfg.route.auto_detect_interface,
+                    wintun.as_deref(),
+                    tun_fd,
+                    &exempt,
+                )
+                .await
+                .map_err(|e| format!("tun: {e}"))?;
                 tun = Some(handle);
             }
             other => warn!("inbound", "вход {other} не поддержан, пропускаю"),
@@ -173,7 +199,10 @@ fn shutdown_runtime(runtime: tokio::runtime::Runtime) {
 
 fn cleanup() {
     engine::clear();
+    common::set_bypass_active(false);
     common::set_bypass_interface(0, 0);
+    #[cfg(target_os = "linux")]
+    common::set_bypass_device(None, None);
     log::set_sink(None);
     ACTIVE.store(false, Ordering::Release);
 }
@@ -255,7 +284,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("aura-lib-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = config_file(&dir, 39191, 39192);
-        let options = || Options { config: cfg.clone(), wintun: None, log: Some(log_sink(|_, _| {})) };
+        let options = || Options { config: cfg.clone(), wintun: None, tun_fd: None, log: Some(log_sink(|_, _| {})) };
 
         for _ in 0..3 {
             let engine = start(options()).expect("запуск");
@@ -271,7 +300,7 @@ mod tests {
         }
 
         // Неудачный запуск не оставляет процесс в состоянии «уже запущено».
-        let missing = Options { config: dir.join("нет.json"), wintun: None, log: None };
+        let missing = Options { config: dir.join("нет.json"), wintun: None, tun_fd: None, log: None };
         assert!(start(missing).is_err());
         let engine = start(options()).expect("запуск после ошибки");
         engine.stop();
@@ -287,7 +316,7 @@ mod tests {
         let cfg = config_file(&dir, 39193, 39194);
         let host = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
         host.block_on(async {
-            let options = Options { config: cfg.clone(), wintun: None, log: Some(log_sink(|_, _| {})) };
+            let options = Options { config: cfg.clone(), wintun: None, tun_fd: None, log: Some(log_sink(|_, _| {})) };
             start(options).expect("запуск").stop();
         });
         let _ = std::fs::remove_dir_all(&dir);

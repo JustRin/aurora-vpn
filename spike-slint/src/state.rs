@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::android::AndroidEngine;
 use crate::core::balancer::Brain;
 use crate::core::clash::ClashApi;
+use crate::core::geoip::Country;
 #[cfg(not(target_os = "android"))]
 use crate::core::process::{CoreSupervisor, Engine};
 use crate::error::Result;
@@ -153,6 +154,8 @@ pub struct AppState {
 
     /// node id → last measured latency; `None` means "probed and unreachable".
     pub latency: RwLock<HashMap<String, Option<u32>>>,
+    /// Адрес узла → страна (из офлайн-базы DB-IP, кэшируется на диске).
+    pub countries: RwLock<HashMap<String, Country>>,
     /// node id → outbound tag of the currently running core.
     pub tags: RwLock<HashMap<String, String>>,
     /// Теги узлов, которые балансировщик вправе мерить и выбирать — состав
@@ -254,6 +257,7 @@ impl AppState {
         let ui: UiState = store.load("ui");
         let warp: WarpAccount = store.load("warp");
         let engine_overrides: HashMap<String, String> = store.load("engines");
+        let countries: HashMap<String, Country> = store.load("countries");
 
         // Ядро, пережившее прошлый сеанс, здесь больше не снимается молча:
         // оно держит и файл кэша, и виртуальный адаптер, и через него всё ещё
@@ -309,6 +313,7 @@ impl AppState {
             active_id: RwLock::new(ui.active_id),
             warp: RwLock::new(warp),
             latency: RwLock::new(HashMap::new()),
+            countries: RwLock::new(countries),
             tags: RwLock::new(HashMap::new()),
             candidates: RwLock::new(Vec::new()),
             balancer: Mutex::new(None),

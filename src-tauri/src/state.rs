@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::android::AndroidEngine;
 use crate::core::balancer::Brain;
 use crate::core::clash::ClashApi;
+use crate::core::geoip::Country;
 #[cfg(not(target_os = "android"))]
 use crate::core::process::{CoreSupervisor, Engine};
 use crate::error::Result;
@@ -155,6 +156,8 @@ pub struct AppState {
 
     /// node id → last measured latency; `None` means "probed and unreachable".
     pub latency: RwLock<HashMap<String, Option<u32>>>,
+    /// Адрес узла → страна (из офлайн-базы DB-IP, кэшируется на диске).
+    pub countries: RwLock<HashMap<String, Country>>,
     /// node id → outbound tag of the currently running core.
     pub tags: RwLock<HashMap<String, String>>,
     /// Теги узлов, которые балансировщик вправе мерить и выбирать — состав
@@ -213,6 +216,7 @@ impl AppState {
         config_dir: PathBuf,
         #[cfg(target_os = "android")] app: tauri::AppHandle,
         #[cfg(not(target_os = "android"))] core_exe: PathBuf,
+        #[cfg(not(target_os = "android"))] aura_exe: Option<PathBuf>,
         #[cfg(not(target_os = "android"))] xray_exe: Option<PathBuf>,
     ) -> Result<Self> {
         let paths = Paths::new(config_dir);
@@ -236,6 +240,7 @@ impl AppState {
         let ui: UiState = store.load("ui");
         let warp: WarpAccount = store.load("warp");
         let engine_overrides: HashMap<String, String> = store.load("engines");
+        let countries: HashMap<String, Country> = store.load("countries");
 
         // A core surviving a previous crash still owns the virtual adapter, and
         // a crash in system-proxy mode leaves the machine pointed at a listener
@@ -245,12 +250,25 @@ impl AppState {
         #[cfg(not(target_os = "android"))]
         {
             crate::core::process::kill_orphan(&paths.pid_file, &core_exe);
+            if let Some(ref aura) = aura_exe {
+                crate::core::process::kill_orphan(&paths.pid_file, aura);
+            }
             crate::sys::sysproxy::init(paths.config_dir.join("sysproxy-backup.json"));
             crate::sys::sysproxy::restore_after_crash(settings.mixed_port);
         }
 
         #[cfg(not(target_os = "android"))]
-        let elevated = elevate::tun_allowed(&core_exe);
+        let elevated = {
+            #[cfg(target_os = "macos")]
+            {
+                elevate::tun_allowed(&core_exe)
+                    || aura_exe.as_deref().is_some_and(elevate::core_has_root)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                elevate::tun_allowed(&core_exe)
+            }
+        };
         #[cfg(target_os = "android")]
         let elevated = elevate::is_elevated();
 
@@ -270,13 +288,16 @@ impl AppState {
             settings.stats_retention_days,
         ));
 
-        Ok(Self {
+        #[cfg(not(target_os = "android"))]
+        let core = {
+            let mut sup = CoreSupervisor::new(Engine::SingBox, core_exe, paths.work_dir.clone());
+            sup.set_aura_exe(aura_exe);
+            Mutex::new(sup)
+        };
+
+        let state = Self {
             #[cfg(not(target_os = "android"))]
-            core: Mutex::new(CoreSupervisor::new(
-                Engine::SingBox,
-                core_exe,
-                paths.work_dir.clone(),
-            )),
+            core,
             #[cfg(target_os = "android")]
             core: Mutex::new(AndroidEngine::new(app, paths.log_file.clone())),
             #[cfg(not(target_os = "android"))]
@@ -293,6 +314,7 @@ impl AppState {
             active_id: RwLock::new(ui.active_id),
             warp: RwLock::new(warp),
             latency: RwLock::new(HashMap::new()),
+            countries: RwLock::new(countries),
             tags: RwLock::new(HashMap::new()),
             candidates: RwLock::new(Vec::new()),
             balancer: Mutex::new(None),
@@ -307,7 +329,59 @@ impl AppState {
             stats,
             session: AtomicU64::new(0),
             fast_crashes: AtomicU32::new(0),
-        })
+        };
+        let _ = state.sync_core_engine();
+        Ok(state)
+    }
+
+    /// Привести супервизор к ядру из настроек. Возвращает предупреждение, если
+    /// пришлось откатиться на sing-box из-за отсутствующего драйвера или прав.
+    pub fn sync_core_engine(&self) -> Option<&'static str> {
+        use crate::settings::CoreEngine;
+        let (wanted, tun) = {
+            let settings = self.settings.read();
+            (settings.core_engine, settings.tunnel_mode == TunnelMode::Tun)
+        };
+        // Veil умеет только Aura: выбранный Veil-узел на Android/ПК запускает Aura
+        // напрямую (а при sing-box пойдёт через сайдкар `core/veil.rs`).
+        let veil = {
+            let active = self.resolve_active_id();
+            self.nodes.read().iter().any(|n| n.id == active && n.needs_aura())
+        };
+        let want_aura = wanted == CoreEngine::Aura || veil;
+
+        #[cfg(target_os = "android")]
+        {
+            let _ = tun;
+            let engine = if want_aura { CoreEngine::Aura } else { CoreEngine::SingBox };
+            self.core.lock().use_engine(engine);
+            None
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let wintun = crate::locate_wintun();
+            #[cfg(windows)]
+            if want_aura && tun && wintun.is_none() {
+                self.core.lock().use_engine(Engine::SingBox, wintun);
+                return Some("рядом с приложением нет wintun.dll — работаю на sing-box");
+            }
+            #[cfg(target_os = "macos")]
+            if want_aura && tun && !elevate::is_elevated() {
+                let mut core = self.core.lock();
+                let aura_ready = core.aura_exe().is_some_and(elevate::core_has_root);
+                if !aura_ready && elevate::core_has_root(core.exe()) {
+                    core.use_engine(Engine::SingBox, wintun);
+                    return Some(
+                        "у бинарника aura-engine нет прав root — временно работаю на sing-box \
+                         (перевыдайте права ядру в настройках)",
+                    );
+                }
+            }
+            let _ = tun;
+            let engine = if want_aura { Engine::Aura } else { Engine::SingBox };
+            self.core.lock().use_engine(engine, wintun);
+            None
+        }
     }
 
     pub fn save_settings(&self) -> Result<()> {

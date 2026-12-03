@@ -55,13 +55,14 @@ struct Conn {
     send: SendRequest<Bytes>,
     born: Instant,
     lifetime: Duration,
+    gen: u64,
     dead: Arc<AtomicBool>,
     streams: Arc<AtomicUsize>,
 }
 
 impl Conn {
-    fn usable(&self) -> bool {
-        !self.dead.load(Ordering::Relaxed) && self.born.elapsed() < self.lifetime
+    fn usable(&self, gen: u64) -> bool {
+        self.gen == gen && !self.dead.load(Ordering::Relaxed) && self.born.elapsed() < self.lifetime
     }
 }
 
@@ -70,6 +71,8 @@ pub struct Client {
     key: UserKey,
     connector: Connector,
     pool: Mutex<Vec<Conn>>,
+    /// Счётчик поколения сети: смена Wi-Fi/интерфейса мгновенно сбрасывает пул h2.
+    generation: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// Часы сервера минус наши, секунды. Жетон живёт ±5 минут, а у телефонов
     /// бывают сбитые часы и не тот часовой пояс; время сервера берём из
     /// заголовка `Date` ответа на загрузку страницы — его шлёт любой сайт.
@@ -82,7 +85,21 @@ impl Client {
             cfg.path.insert(0, '/');
         }
         let key = UserKey::new(&cfg.password);
-        Self { cfg, key, connector, pool: Mutex::new(Vec::new()), clock_offset: AtomicI64::new(0) }
+        Self {
+            cfg,
+            key,
+            connector,
+            pool: Mutex::new(Vec::new()),
+            generation: Arc::new(|| 0),
+            clock_offset: AtomicI64::new(0),
+        }
+    }
+
+    /// Источник поколения сети: как только число меняется, старые h2-соединения
+    /// из пула больше не переиспользуются.
+    pub fn with_generation(mut self, generation: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+        self.generation = Arc::new(generation);
+        self
     }
 
     /// Открыть поток туннеля. `addr` — цель в формате SOCKS5, `cmd` —
@@ -118,7 +135,8 @@ impl Client {
         // Замок держится и на время дозвона: одновременные запросы ждут одно
         // новое соединение, а не открывают по своему, как браузер не стал бы.
         let mut pool = self.pool.lock().await;
-        pool.retain(Conn::usable);
+        let gen = (self.generation)();
+        pool.retain(|c| c.usable(gen));
         if let Some(c) = pool.iter().find(|c| c.streams.load(Ordering::Relaxed) < STREAMS_PER_CONN) {
             return Ok((c.send.clone(), c.dead.clone(), c.streams.clone()));
         }
@@ -147,7 +165,14 @@ impl Client {
         self.warmup(send.clone()).await;
         let lifetime = Duration::from_secs(rand::thread_rng().gen_range(LIFETIME_SECS));
         let streams = Arc::new(AtomicUsize::new(0));
-        pool.push(Conn { send: send.clone(), born: Instant::now(), lifetime, dead: dead.clone(), streams: streams.clone() });
+        pool.push(Conn {
+            send: send.clone(),
+            born: Instant::now(),
+            lifetime,
+            gen,
+            dead: dead.clone(),
+            streams: streams.clone(),
+        });
         Ok((send, dead, streams))
     }
 

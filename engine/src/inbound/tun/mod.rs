@@ -5,14 +5,21 @@
 //!   это и есть главная экономия против gVisor в sing-box;
 //! - UDP разбирается здесь же: одна сессия на пару адресов, ответы собираются вручную.
 //!
-//! От платформы нужно только устройство ([`Device`]) и настройка маршрутов. Сейчас
-//! реализована одна — Windows (`windows`); на остальных `start` честно отказывает, и
-//! там по-прежнему работают sing-box и libbox.
+//! От платформы нужно только устройство ([`Device`]) и настройка маршрутов:
+//! Windows (Wintun), Linux (`/dev/net/tun`), macOS (`utun`) и Android (`VpnService` + smoltcp).
 
-#![cfg_attr(not(windows), allow(dead_code))]
-
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 mod nat;
 pub mod packet;
+#[cfg(any(target_os = "android", feature = "userspace-tcp"))]
+mod smol;
+#[cfg(unix)]
+mod unix_fd;
 #[cfg(windows)]
 mod windows;
 
@@ -39,7 +46,7 @@ use nat::Nat;
 use packet::{Parsed, PROTO_TCP, PROTO_UDP, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN};
 
 const UDP_IDLE: Duration = Duration::from_secs(60);
-const UDP_QUEUE: usize = 4096;
+pub(crate) const UDP_QUEUE: usize = 4096;
 const SESSION_QUEUE: usize = 256;
 
 /// Виртуальный адаптер платформы. Вызовы идут на каждый пакет, поэтому и приём, и
@@ -89,6 +96,11 @@ pub struct TunHandle {
 }
 
 impl TunHandle {
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn from_parts(device: Arc<dyn Device>, reader: JoinHandle<()>, platform: Box<dyn Any + Send + Sync>) -> Self {
+        Self { device, reader: Some(reader), _platform: platform }
+    }
+
     pub fn is_alive(&self) -> bool {
         self.reader.as_ref().is_some_and(|reader| !reader.is_finished())
     }
@@ -108,47 +120,66 @@ impl Drop for TunHandle {
 }
 
 /// `exempt` — пути программ, которым строгий режим разрешает выход мимо туннеля
-/// (см. `Config::direct_process_paths`).
-#[cfg(windows)]
+/// (см. `Config::direct_process_paths`). `tun_fd` используется на Android.
 pub async fn start(
     opts: &InboundOpts,
     ctx: Arc<Context>,
     auto_detect: bool,
     wintun: Option<&Path>,
+    tun_fd: Option<i32>,
     exempt: &[String],
 ) -> Result<TunHandle, String> {
-    windows::start(opts, ctx, auto_detect, wintun, exempt).await
-}
-
-#[cfg(not(windows))]
-pub async fn start(_: &InboundOpts, _: Arc<Context>, _: bool, _: Option<&Path>, _: &[String]) -> Result<TunHandle, String> {
-    Err("TUN на этой платформе пока не реализован".to_string())
+    #[cfg(windows)]
+    {
+        let _ = tun_fd;
+        windows::start(opts, ctx, auto_detect, wintun, exempt).await
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (wintun, tun_fd, exempt);
+        linux::start(opts, ctx, auto_detect).await
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (wintun, tun_fd, exempt);
+        macos::start(opts, ctx, auto_detect).await
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (auto_detect, wintun, exempt);
+        android::start(opts, ctx, tun_fd).await
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
+    {
+        let _ = (opts, ctx, auto_detect, wintun, tun_fd, exempt);
+        Err("TUN на этой платформе пока не реализован".to_string())
+    }
 }
 
 /// Точки туннеля для одного семейства адресов.
 #[derive(Clone, Copy)]
-struct Endpoints {
-    tun: IpAddr,
-    server: IpAddr,
+pub(crate) struct Endpoints {
+    pub(crate) tun: IpAddr,
+    pub(crate) server: IpAddr,
 }
 
 #[derive(Clone)]
-struct Shared {
-    device: Arc<dyn Device>,
-    nat: Arc<Nat>,
-    v4: Option<Endpoints>,
-    v6: Option<Endpoints>,
-    listen_v4: u16,
-    listen_v6: u16,
-    clock: Arc<AtomicU64>,
-    udp: mpsc::Sender<UdpMsg>,
-    metrics: Arc<NetMetrics>,
+pub(crate) struct Shared {
+    pub(crate) device: Arc<dyn Device>,
+    pub(crate) nat: Arc<Nat>,
+    pub(crate) v4: Option<Endpoints>,
+    pub(crate) v6: Option<Endpoints>,
+    pub(crate) listen_v4: u16,
+    pub(crate) listen_v6: u16,
+    pub(crate) clock: Arc<AtomicU64>,
+    pub(crate) udp: mpsc::Sender<UdpMsg>,
+    pub(crate) metrics: Arc<NetMetrics>,
 }
 
-struct UdpMsg {
-    src: SocketAddr,
-    dst: SocketAddr,
-    data: Vec<u8>,
+pub(crate) struct UdpMsg {
+    pub(crate) src: SocketAddr,
+    pub(crate) dst: SocketAddr,
+    pub(crate) data: Vec<u8>,
 }
 
 /// Запустить стек поверх готового устройства: адрес на адаптере уже стоит.
@@ -353,7 +384,7 @@ fn send_udp(device: &Arc<dyn Device>, src: SocketAddr, dst: SocketAddr, payload:
 
 type UdpKey = (SocketAddr, SocketAddr);
 
-async fn udp_dispatch(mut rx: mpsc::Receiver<UdpMsg>, shared: Shared, ctx: Arc<Context>) {
+pub(crate) async fn udp_dispatch(mut rx: mpsc::Receiver<UdpMsg>, shared: Shared, ctx: Arc<Context>) {
     let mut sessions: HashMap<UdpKey, mpsc::Sender<Vec<u8>>> = HashMap::new();
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<UdpKey>();
     loop {

@@ -59,10 +59,13 @@ jobs:
       - name: Rust tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
-      # Движок пока работает только в клиенте для Windows, но собираться и проходить
-      # тесты обязан везде: иначе перенос на другие платформы начнётся с починки.
+      # Движок работает на всех платформах (Windows, Linux, macOS, Android):
+      # прогоняем тесты вместе с `userspace-tcp` (`smoltcp`), чтобы проверять
+      # и Android-стек на каждом коммите.
       - name: Engine tests
-        run: cargo test --manifest-path engine/Cargo.toml
+        run: |
+          cargo test --manifest-path engine/Cargo.toml --features userspace-tcp
+          cargo build --manifest-path engine/Cargo.toml --bin aura-engine
 
       # Свой протокол: клиент живёт в движке, сервер собирается из того же крейта.
       - name: Veil tests

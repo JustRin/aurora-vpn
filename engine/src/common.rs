@@ -3,7 +3,7 @@
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -161,17 +161,43 @@ pub trait PacketConn: Send + Sync {
 
 // ------------------------------------------------------------- мимо туннеля
 
-/// Индекс физического интерфейса; 0 — привязка не нужна (туннеля нет).
+/// Включён ли режим обхода собственного TUN: пока он активен, отсутствие
+/// физического интерфейса (например, при кратковременном отвале Wi-Fi) обязано
+/// сразу возвращать `NetworkUnreachable`, а не пускать сокет петлёй в свой же TUN.
+static BYPASS_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Индекс физического интерфейса; 0 — физического маршрута сейчас нет.
 static BYPASS_IF_V4: AtomicU32 = AtomicU32::new(0);
 static BYPASS_IF_V6: AtomicU32 = AtomicU32::new(0);
-/// Счётчики поколений сети и прокси-селектора: по ним пулы (DNS, Hysteria2)
+/// Linux: имя физического интерфейса (NUL-terminated) для `SO_BINDTODEVICE`.
+#[cfg(target_os = "linux")]
+static BYPASS_DEV_V4: parking_lot::RwLock<Option<Vec<u8>>> = parking_lot::const_rwlock(None);
+#[cfg(target_os = "linux")]
+static BYPASS_DEV_V6: parking_lot::RwLock<Option<Vec<u8>>> = parking_lot::const_rwlock(None);
+/// Счётчики поколений сети и прокси-селектора: по ним пулы (DNS, Hysteria2, Veil)
 /// мгновенно сбрасывают соединения, привязанные к старому интерфейсу или узлу.
 static NET_GEN: AtomicU64 = AtomicU64::new(1);
 static PROXY_GEN: AtomicU64 = AtomicU64::new(1);
 
+pub fn set_bypass_active(active: bool) {
+    BYPASS_ACTIVE.store(active, Ordering::Release);
+}
+
 pub fn set_bypass_interface(v4: u32, v6: u32) {
     BYPASS_IF_V4.store(v4, Ordering::Relaxed);
     BYPASS_IF_V6.store(v6, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_bypass_device(v4: Option<&str>, v6: Option<&str>) {
+    let to_c = |name: Option<&str>| {
+        name.filter(|s| !s.is_empty()).map(|s| {
+            let mut b = s.as_bytes().to_vec();
+            b.push(0);
+            b
+        })
+    };
+    *BYPASS_DEV_V4.write() = to_c(v4);
+    *BYPASS_DEV_V6.write() = to_c(v6);
 }
 
 pub fn network_generation() -> u64 {
@@ -197,6 +223,12 @@ fn bind_bypass(raw: std::os::windows::io::RawSocket, v6: bool) -> io::Result<()>
     use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF};
     let index = if v6 { BYPASS_IF_V6.load(Ordering::Relaxed) } else { BYPASS_IF_V4.load(Ordering::Relaxed) };
     if index == 0 {
+        if BYPASS_ACTIVE.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::NetworkUnreachable,
+                "нет физического интерфейса с выходом в сеть",
+            ));
+        }
         return Ok(());
     }
     // У v4 индекс в сетевом порядке, у v6 — в родном: так описано в MSDN.
@@ -207,6 +239,67 @@ fn bind_bypass(raw: std::os::windows::io::RawSocket, v6: bool) -> io::Result<()>
     };
     let rc = unsafe {
         setsockopt(raw as usize, level, name, &value as *const u32 as *const u8, std::mem::size_of::<u32>() as i32)
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Linux: привязка к физическому устройству через `SO_BINDTODEVICE`.
+#[cfg(target_os = "linux")]
+fn bind_bypass(fd: std::os::fd::RawFd, v6: bool) -> io::Result<()> {
+    if !BYPASS_ACTIVE.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let dev = if v6 { BYPASS_DEV_V6.read().clone() } else { BYPASS_DEV_V4.read().clone() };
+    let Some(dev) = dev else {
+        return Err(io::Error::new(
+            io::ErrorKind::NetworkUnreachable,
+            "нет физического интерфейса с выходом в сеть",
+        ));
+    };
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            dev.as_ptr() as *const libc::c_void,
+            dev.len() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// macOS: привязка к физическому интерфейсу по индексу через `IP_BOUND_IF` / `IPV6_BOUND_IF`.
+#[cfg(target_os = "macos")]
+fn bind_bypass(fd: std::os::fd::RawFd, v6: bool) -> io::Result<()> {
+    const IP_BOUND_IF: libc::c_int = 25;
+    const IPV6_BOUND_IF: libc::c_int = 125;
+    if !BYPASS_ACTIVE.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let index = if v6 { BYPASS_IF_V6.load(Ordering::Relaxed) } else { BYPASS_IF_V4.load(Ordering::Relaxed) };
+    if index == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NetworkUnreachable,
+            "нет физического интерфейса с выходом в сеть",
+        ));
+    }
+    let (level, opt) = if v6 { (libc::IPPROTO_IPV6, IPV6_BOUND_IF) } else { (libc::IPPROTO_IP, IP_BOUND_IF) };
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            opt,
+            &index as *const u32 as *const libc::c_void,
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        )
     };
     if rc == 0 {
         Ok(())
@@ -243,6 +336,13 @@ pub async fn tcp_connect(addr: SocketAddr) -> io::Result<TcpStream> {
         // Петля живёт сама по себе: привязка к физическому интерфейсу её сломает.
         if !addr.ip().is_loopback() {
             bind_bypass(socket.as_raw_socket(), addr.is_ipv6())?;
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::fd::AsRawFd;
+        if !addr.ip().is_loopback() {
+            bind_bypass(socket.as_raw_fd(), addr.is_ipv6())?;
         }
     }
     #[cfg(unix)]
@@ -338,6 +438,11 @@ pub fn udp_std_socket(v6: bool) -> io::Result<std::net::UdpSocket> {
     {
         use std::os::windows::io::AsRawSocket;
         bind_bypass(socket.as_raw_socket(), v6)?;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::fd::AsRawFd;
+        bind_bypass(socket.as_raw_fd(), v6)?;
     }
     #[cfg(unix)]
     if let Some(protect) = protector() {

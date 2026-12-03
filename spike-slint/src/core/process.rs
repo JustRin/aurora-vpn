@@ -328,6 +328,7 @@ impl CoreSupervisor {
         let engine = aura_engine::start(aura_engine::Options {
             config: config.to_path_buf(),
             wintun: self.wintun.clone(),
+            tun_fd: None,
             log: Some(sink),
         })
         .map_err(|e| AppError::msg(format!("aura-engine: {e}")))?;

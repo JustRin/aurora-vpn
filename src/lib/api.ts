@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AutostartMode,
   ClashMode,
+  CountryMap,
   ImportReport,
   LatencyMap,
   LogLine,
@@ -31,6 +32,7 @@ export const EVT = {
   nodes: "app://nodes",
   subscriptions: "app://subscriptions",
   latency: "app://latency",
+  countries: "app://countries",
   updateProgress: "app://update-progress",
 } as const;
 
@@ -156,6 +158,10 @@ export function onSubscriptions(
 
 export function onLatency(cb: (value: LatencyMap) => void): Promise<UnlistenFn> {
   return listen<LatencyMap>(EVT.latency, (e) => cb(e.payload));
+}
+
+export function onCountries(cb: (value: CountryMap) => void): Promise<UnlistenFn> {
+  return listen<CountryMap>(EVT.countries, (e) => cb(e.payload));
 }
 
 export function onUpdateProgress(

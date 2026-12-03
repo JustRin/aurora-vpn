@@ -262,6 +262,24 @@ fn rule_set(tag: &str, dir: &Path) -> Value {
     })
 }
 
+/// Частные и локальные подсети, исключаемые из маршрутов TUN:
+/// шлюз роутера, LAN, DHCP/mDNS остаются напрямую на Wi-Fi/Ethernet.
+/// 172.19.0.0/16 намеренно не исключена — там живёт сам TUN (`172.19.0.1/30` и DNS `172.19.0.2`).
+const LAN_EXCLUDE_V4: [&str; 10] = [
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    "172.16.0.0/15",
+    "172.18.0.0/16",
+    "172.20.0.0/14",
+    "172.24.0.0/13",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "255.255.255.255/32",
+];
+
+const LAN_EXCLUDE_V6: [&str; 2] = ["fe80::/10", "ff00::/8"];
+
 pub fn build(input: &BuildInput) -> Result<BuiltConfig> {
     build_for(input, false)
 }
@@ -666,6 +684,13 @@ pub fn build_for(input: &BuildInput, aura_native: bool) -> Result<BuiltConfig> {
             "strict_route": settings.strict_route,
             "stack": settings.tun_stack.as_str()
         });
+        if split.bypass_private {
+            let mut exclude: Vec<&str> = LAN_EXCLUDE_V4.to_vec();
+            if settings.ipv6 {
+                exclude.extend_from_slice(&LAN_EXCLUDE_V6);
+            }
+            tun["route_exclude_address"] = json!(exclude);
+        }
         // Per-app split tunnelling happens at the TUN device itself: libbox
         // passes these lists to VpnService.Builder, so excluded apps never
         // enter the tunnel at all. `AppRule.path` carries the package name.

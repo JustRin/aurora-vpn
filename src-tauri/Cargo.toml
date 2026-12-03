@@ -51,6 +51,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 # The Amnezia apps' `vpn://` links carry a Qt-compressed (zlib) profile.
 # Already in the tree through `image`'s PNG decoder.
 flate2 = "1"
+# База стран DB-IP: формат MaxMind, отдаётся упакованной.
+maxminddb = "0.26"
 
 # QR codes as an import source. `rqrr` finds and reads the code, `image` turns
 # whatever the user picked — a screenshot from the gallery, a photo, a saved
@@ -81,6 +83,7 @@ sys-locale = "0.3"
 # (aws-lc-rs) fights the NDK cross-compile. Bundled webpki roots over ring
 # avoid both — see `net::http_builder`.
 [target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
 reqwest = { version = "0.13", default-features = false, features = [
   "json",
   "charset",

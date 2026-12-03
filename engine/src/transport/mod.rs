@@ -6,6 +6,7 @@ pub mod xhttp;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 
@@ -148,22 +149,42 @@ impl Upstream {
         Ok(Box::new(crate::metrics::TrackedTcpStream::new(tcp_connect_any(addrs).await?)))
     }
 
+    /// Локальная копия конфига с включённым `post_quantum` для пробного повтора:
+    /// общий флаг узла фиксируется только после успешного рукопожатия.
+    fn with_reality_pq(cfg: &TlsConfig) -> TlsConfig {
+        let mut next = cfg.clone();
+        if let Some(r) = next.reality.as_mut() {
+            r.post_quantum = Arc::new(AtomicBool::new(true));
+        }
+        next
+    }
+
     /// TLS-слой с повторным дозвоном по двум известным поводам: отказ короткому
     /// hello у REALITY и сервер без TLS 1.3.
     async fn tls_layer(&self, cfg: &TlsConfig) -> io::Result<BoxStream> {
         use std::sync::atomic::Ordering;
         let mut attempt = 0;
         loop {
-            let plain;
-            let cfg = if cfg.pq_advertise && self.pq_rejected.load(Ordering::Relaxed) {
-                plain = TlsConfig { pq_advertise: false, ..cfg.clone() };
-                &plain
+            let owned;
+            let eff = if attempt > 0 {
+                owned = Self::with_reality_pq(cfg);
+                &owned
+            } else if cfg.pq_advertise && self.pq_rejected.load(Ordering::Relaxed) {
+                owned = TlsConfig { pq_advertise: false, ..cfg.clone() };
+                &owned
             } else {
                 cfg
             };
             let tcp = self.tcp().await?;
-            match tls::handshake(tcp, cfg).await {
-                Ok(stream) => return Ok(Box::new(stream)),
+            match tls::handshake(tcp, eff).await {
+                Ok(stream) => {
+                    if attempt > 0 {
+                        if let Some(r) = &cfg.reality {
+                            r.post_quantum.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    return Ok(Box::new(stream));
+                }
                 Err(e) => match retry_reason(&e) {
                     Some(Retry::RealityWantsPostQuantum) if attempt == 0 => {
                         crate::info!("tls", "{}: сервер требует X25519MLKEM768, повторяю с длинным hello", self.server);
@@ -221,12 +242,27 @@ impl Upstream {
 
     /// Для Vision: нужен наш поток с доступом к сырому сокету.
     pub async fn open_tls13(&self) -> io::Result<Tls13Stream> {
+        use std::sync::atomic::Ordering;
         let cfg = self.tls.as_ref().ok_or_else(|| other("vision требует TLS"))?;
         let mut attempt = 0;
         loop {
+            let owned;
+            let eff = if attempt > 0 {
+                owned = Self::with_reality_pq(cfg);
+                &owned
+            } else {
+                cfg
+            };
             let tcp = self.tcp().await?;
-            match tls::handshake(tcp, cfg).await {
-                Ok(stream) => return Ok(stream),
+            match tls::handshake(tcp, eff).await {
+                Ok(stream) => {
+                    if attempt > 0 {
+                        if let Some(r) = &cfg.reality {
+                            r.post_quantum.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    return Ok(stream);
+                }
                 Err(e) => match retry_reason(&e) {
                     Some(Retry::RealityWantsPostQuantum) if attempt == 0 => {
                         crate::info!("tls", "{}: сервер требует X25519MLKEM768, повторяю с длинным hello", self.server);
@@ -337,5 +373,25 @@ mod tests {
         assert_eq!(decode_short_id("").unwrap(), [0; 8]);
         assert!(decode_short_id("abc").is_none());
         assert!(decode_short_id("00112233445566778899").is_none());
+    }
+
+    #[test]
+    fn reality_pq_retry_does_not_mutate_shared_flag() {
+        use std::sync::atomic::Ordering;
+        let orig = TlsConfig {
+            sni: "example.com".into(),
+            alpn: vec![],
+            insecure: false,
+            fingerprint: "chrome".into(),
+            reality: Some(RealityConfig {
+                public_key: [7; 32],
+                short_id: [0; 8],
+                post_quantum: Arc::new(AtomicBool::new(false)),
+            }),
+            pq_advertise: false,
+        };
+        let retry = Upstream::with_reality_pq(&orig);
+        assert!(!orig.reality.as_ref().unwrap().post_quantum.load(Ordering::Relaxed));
+        assert!(retry.reality.as_ref().unwrap().post_quantum.load(Ordering::Relaxed));
     }
 }

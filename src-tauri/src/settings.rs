@@ -22,6 +22,18 @@ pub enum TunStack {
     Gvisor,
 }
 
+/// Какое ядро ведёт трафик. Переключается без переустановки: оба лежат рядом.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CoreEngine {
+    SingBox,
+    /// Свой движок на Rust (`engine/`): меньше памяти, нативные Veil, XHTTP,
+    /// MASQUE и VLESS Encryption. Узел, который он пока не везёт (WireGuard/WARP,
+    /// TUIC, gRPC/HTTP, multiplex), на это подключение уходит на sing-box.
+    #[default]
+    Aura,
+}
+
 impl TunStack {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -36,6 +48,7 @@ impl TunStack {
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub tunnel_mode: TunnelMode,
+    pub core_engine: CoreEngine,
     pub mixed_port: u16,
     pub clash_port: u16,
     pub allow_lan: bool,
@@ -91,6 +104,9 @@ pub struct Settings {
     /// Сколько дней хранить расширенную статистику на диске; 0 — только текущая
     /// сессия в памяти. По умолчанию 30 дней (1 месяц).
     pub stats_retention_days: u32,
+    /// Разовый переезд на Aura: прежний выбор sing-box был значением по
+    /// умолчанию, а не решением пользователя. Дальше выбор пользователя не трогаем.
+    pub aura_default_applied: bool,
 }
 
 /// Адрес замера задержки. Именно http, не https: после дозвона до узла https
@@ -119,6 +135,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             tunnel_mode: TunnelMode::Tun,
+            core_engine: CoreEngine::Aura,
             mixed_port: 2080,
             clash_port: 9191,
             allow_lan: false,
@@ -155,6 +172,9 @@ impl Default for Settings {
             // the most common way one of these clients stops working.
             sub_auto_update_min: 1440,
             stats_retention_days: 30,
+            // false и у нового файла: serde берёт недостающие поля отсюда, и
+            // только так переезд сработает для старых файлов без этого поля.
+            aura_default_applied: false,
         }
     }
 }
@@ -170,6 +190,8 @@ impl Settings {
     pub fn tunnel_changed(&self, next: &Settings) -> bool {
         let Settings {
             tunnel_mode,
+            // Смена ядра — это перезапуск туннеля.
+            core_engine,
             mixed_port,
             clash_port,
             allow_lan,
@@ -192,6 +214,7 @@ impl Settings {
             balancer_interval_min: _,
             balancer_tolerance_ms: _,
             auto_select: _,
+            aura_default_applied: _,
             // UI-only: never part of the generated document.
             auto_connect: _,
             start_minimized: _,
@@ -205,6 +228,7 @@ impl Settings {
         } = self;
 
         *tunnel_mode != next.tunnel_mode
+            || *core_engine != next.core_engine
             || *mixed_port != next.mixed_port
             || *clash_port != next.clash_port
             || *allow_lan != next.allow_lan
@@ -238,6 +262,11 @@ impl Settings {
             if self.balancer == Balancer::Manual {
                 self.balancer = Balancer::Fastest;
             }
+            changed = true;
+        }
+        if !self.aura_default_applied {
+            self.aura_default_applied = true;
+            self.core_engine = CoreEngine::Aura;
             changed = true;
         }
         if self.latency_url == OLD_LATENCY_URL {
@@ -336,7 +365,7 @@ impl Default for SplitConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{Balancer, Settings, SplitConfig};
+    use super::{Balancer, CoreEngine, Settings, SplitConfig};
 
     #[test]
     fn ui_preferences_do_not_touch_the_tunnel() {
@@ -385,8 +414,20 @@ mod tests {
         assert!(explicit.migrate());
         assert_eq!(explicit.balancer, Balancer::Failover);
 
-        let mut untouched = Settings::default();
+        let mut untouched = Settings { aura_default_applied: true, ..Settings::default() };
         assert!(!untouched.migrate());
+    }
+
+    #[test]
+    fn aura_becomes_the_engine_once() {
+        let mut old: Settings = serde_json::from_str(r#"{"coreEngine": "sing-box"}"#).unwrap();
+        assert!(old.migrate());
+        assert_eq!(old.core_engine, CoreEngine::Aura);
+        old.core_engine = CoreEngine::SingBox;
+        let mut again: Settings = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert!(!again.migrate());
+        assert_eq!(again.core_engine, CoreEngine::SingBox);
+        assert_eq!(Settings::default().core_engine, CoreEngine::Aura);
     }
 
     #[test]
