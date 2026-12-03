@@ -224,7 +224,7 @@ const PATCHES = [
             ),
           },
           {
-            // sing-box 1.14.6+
+            // sing-box 1.14.6
             find: lines(
               "\tif !verifier.verified {",
               "\t\trealityClientFallback(ctx, uConn, e.uClient.ServerName(), e.uClient.id)",
@@ -239,6 +239,25 @@ const PATCHES = [
               "\t\t\treturn nil, errRealityWantsPostQuantum",
               "\t\t}",
               '\t\treturn nil, E.New("reality verification failed")',
+              "\t}",
+            ),
+          },
+          {
+            // sing-box 1.14.7+
+            find: lines(
+              "\tif !verifier.verified {",
+              "\t\tgo realityClientFallback(e.ctx, e.HandshakeTimeout(), uConn, e.uClient.ServerName(), e.uClient.id)",
+              "\t\treturn nil, errRealityVerificationFailed",
+              "\t}",
+            ),
+            replace: lines(
+              "\tif !verifier.verified {",
+              "\t\tgo realityClientFallback(e.ctx, e.HandshakeTimeout(), uConn, e.uClient.ServerName(), e.uClient.id)",
+              "\t\tif !postQuantum {",
+              "\t\t\te.postQuantum.Store(true)",
+              "\t\t\treturn nil, errRealityWantsPostQuantum",
+              "\t\t}",
+              "\t\treturn nil, errRealityVerificationFailed",
               "\t}",
             ),
           },
@@ -319,7 +338,7 @@ const PATCHES = [
             ),
           },
           {
-            // sing-box 1.14.6+
+            // sing-box 1.14.6
             find: lines(
               "\ttlsConn, err := aTLS.ClientHandshake(ctx, conn, config)",
               "\tif err != nil {",
@@ -329,6 +348,26 @@ const PATCHES = [
               "\ttlsConn, err := aTLS.ClientHandshake(ctx, conn, config)",
               "\tif err != nil {",
               "\t\tconn.Close()",
+              "\t\tif errors.Is(err, errRealityWantsPostQuantum) {",
+              "\t\t\treturn d.dialContext(ctx, destination, config)",
+              "\t\t}",
+            ),
+          },
+          {
+            // sing-box 1.14.7+
+            find: lines(
+              "\ttlsConn, err := aTLS.ClientHandshake(ctx, conn, config)",
+              "\tif err != nil {",
+              "\t\tif !errors.Is(err, errRealityVerificationFailed) {",
+              "\t\t\tconn.Close()",
+              "\t\t}",
+            ),
+            replace: lines(
+              "\ttlsConn, err := aTLS.ClientHandshake(ctx, conn, config)",
+              "\tif err != nil {",
+              "\t\tif !errors.Is(err, errRealityVerificationFailed) {",
+              "\t\t\tconn.Close()",
+              "\t\t}",
               "\t\tif errors.Is(err, errRealityWantsPostQuantum) {",
               "\t\t\treturn d.dialContext(ctx, destination, config)",
               "\t\t}",
