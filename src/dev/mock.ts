@@ -174,6 +174,7 @@ const snapshot: Snapshot = {
     state: "disconnected",
     message: "",
     sinceMs: null,
+    coreVersion: "",
     mode: "Rule",
     tunnelMode: "tun",
     activeId: "a",

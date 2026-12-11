@@ -153,8 +153,6 @@ pub async fn ensure_db_via(state: &AppState, proxy: Option<&str>) -> Result<Path
 }
 
 async fn fetch(client: &reqwest::Client, url: &str, path: &Path) -> Result<()> {
-    use std::io::Read;
-
     let packed = client
         .get(url)
         .send()
@@ -167,15 +165,23 @@ async fn fetch(client: &reqwest::Client, url: &str, path: &Path) -> Result<()> {
     // дольше, чем стоит держать чужую задачу рантайма.
     let target = path.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut plain = Vec::new();
-        flate2::read::GzDecoder::new(&packed[..]).read_to_end(&mut plain)?;
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
         // Через временный файл с проверкой формата: оборванная или битая
         // загрузка не должна подменить готовую базу.
         let temp = target.with_extension("part");
-        std::fs::write(&temp, &plain)?;
+        let unpack = (|| -> std::io::Result<()> {
+            let mut plain = std::fs::File::create(&temp)?;
+            let mut decoder = flate2::read::GzDecoder::new(&packed[..]);
+            std::io::copy(&mut decoder, &mut plain)?;
+            Ok(())
+        })();
+        drop(packed);
+        if let Err(err) = unpack {
+            let _ = std::fs::remove_file(&temp);
+            return Err(err.into());
+        }
         if let Err(err) = maxminddb::Reader::open_readfile(&temp) {
             let _ = std::fs::remove_file(&temp);
             return Err(AppError::msg(format!("база стран повреждена: {err}")));

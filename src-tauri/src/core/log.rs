@@ -42,6 +42,22 @@ impl LogBuffer {
         self.lines.iter().cloned().collect()
     }
 
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    pub fn failure_since(&self, first_seq: u64) -> Option<String> {
+        self.lines
+            .iter()
+            .rev()
+            .take_while(|line| line.seq >= first_seq)
+            .find(|line| {
+                matches!(line.level.as_str(), "fatal" | "error" | "panic")
+                    && !is_connection_churn(&line.text)
+            })
+            .map(|line| line.text.clone())
+    }
+
     pub fn clear(&mut self) {
         self.lines.clear();
     }
@@ -101,8 +117,14 @@ pub fn is_connection_churn(text: &str) -> bool {
 ///
 /// Ищем по английским словам самого sing-box: текст ошибки Windows приходит
 /// уже переведённым на язык системы, и опираться на него нельзя.
+pub fn is_wintun_adapter_conflict(text: &str) -> bool {
+    text.contains("configure tun interface")
+        && text.contains("create adapter:")
+        && text.contains("open existing adapter:")
+}
+
 pub fn explain(text: &str) -> Option<&'static str> {
-    if text.contains("configure tun interface") && text.contains("create adapter") {
+    if is_wintun_adapter_conflict(text) {
         return Some(
             "не удалось создать виртуальный адаптер — его всё ещё держит прошлый \
              запуск. Подождите полминуты и подключитесь снова; если не поможет, \
@@ -215,11 +237,13 @@ mod tests {
         // Локализованная Windows подставляет свой перевод — опора только на
         // английские слова самого sing-box.
         assert!(explain(
-            "start service: start inbound/tun[tun-in]: configure tun interface:              (create adapter: Невозможно создать файл, так как он уже существует.)"
+            "start service: start inbound/tun[tun-in]: configure tun interface:              (create adapter: Невозможно создать файл, так как он уже существует. | open existing adapter: Элемент не найден.)"
         )
         .is_some());
 
         // Прочие сбои остаются как есть.
+        assert!(explain("configure tun interface: create adapter: Access is denied").is_none());
+        assert!(explain("configure tun interface: operation not permitted").is_none());
         assert!(explain("start service: initialize cache-file: timeout").is_none());
     }
 

@@ -228,6 +228,7 @@ export interface Status {
   state: ConnState;
   message: string;
   sinceMs: number | null;
+  coreVersion: string;
   mode: ClashMode;
   tunnelMode: TunnelMode;
   /** The server the user picked; with a balancer, the primary. */

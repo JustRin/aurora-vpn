@@ -169,7 +169,7 @@ fn fall_back_from_aura(app: &AppHandle) -> bool {
     if state.nodes.read().iter().any(|n| n.id == active && n.needs_aura()) {
         return false;
     }
-    let Ok(skipped) = aura_engine::check(&state.paths.config_file) else {
+    let Ok(skipped) = aura_engine::check_outbounds(&state.paths.config_file) else {
         return false;
     };
     let active_tag = state.tags.read().get(&active).cloned();
@@ -205,21 +205,21 @@ fn now_ms() -> i64 {
 /// пишет её как ERROR, но оборванный вкладкой запрос — не причина сбоя, и
 /// показанная в тосте такая строка только уводит от настоящей.
 fn core_error_line(app: &AppHandle) -> Option<String> {
+    core_failure_since(app, 0).map(|detail| failure_detail(&detail))
+}
+
+fn core_failure_since(app: &AppHandle, log_seq: u64) -> Option<String> {
     let state = app.state::<AppState>();
     let core = state.core.lock();
     let logs = core.logs.lock();
-    logs.snapshot()
-        .iter()
-        .rev()
-        .find(|line| {
-            matches!(line.level.as_str(), "fatal" | "error" | "panic")
-                && !crate::core::log::is_connection_churn(&line.text)
-        })
-        .map(|line| match crate::core::log::explain(&line.text) {
-            // Строка ядра остаётся в журнале; в статусе — то, что с ней делать.
-            Some(hint) => hint.to_string(),
-            None => line.text.clone(),
-        })
+    logs.failure_since(log_seq)
+}
+
+fn failure_detail(detail: &str) -> String {
+    match crate::core::log::explain(detail) {
+        Some(hint) => format!("{hint}\n{detail}"),
+        None => detail.to_owned(),
+    }
 }
 
 /// Дождаться панель управления, глядя на само ядро, а не только на часы.
@@ -230,11 +230,15 @@ fn core_error_line(app: &AppHandle) -> Option<String> {
 /// уже принимавшее соединения — и показывал вместо причины последнюю ERROR-
 /// строку журнала: случайный сетевой мусор. Поэтому пока процесс жив, ждём
 /// дольше; а мёртвый — наоборот, не заставляет высиживать таймаут до конца.
-async fn await_control_plane(app: &AppHandle, api: &ClashApi) -> std::result::Result<(), String> {
+async fn await_control_plane(
+    app: &AppHandle,
+    api: &ClashApi,
+    log_seq: u64,
+) -> std::result::Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        if api.version().await.is_ok() {
-            return Ok(());
+        if let Ok(version) = api.version().await {
+            return Ok(version);
         }
         let alive = {
             let state = app.state::<AppState>();
@@ -242,7 +246,9 @@ async fn await_control_plane(app: &AppHandle, api: &ClashApi) -> std::result::Re
             core.is_running()
         };
         if !alive {
-            return Err(core_error_line(app).unwrap_or_else(|| {
+            // The process can exit before the pipe reader delivers its last line.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            return Err(core_failure_since(app, log_seq).unwrap_or_else(|| {
                 "ядро неожиданно завершилось при запуске — подробности в журнале".into()
             }));
         }
@@ -972,6 +978,7 @@ fn shutdown(app: &AppHandle, message: &str) {
         };
         status.message = message.to_string();
         status.since_ms = None;
+        status.core_version.clear();
         status.routed_id.clear();
         status.link = Link::Connecting;
         status.system_proxy = false;
@@ -1032,7 +1039,7 @@ fn checks(n: u32) -> String {
 
 /// Собрать автомат под текущие настройки и конфиг. Возвращает тег узла, на
 /// который должен смотреть селектор; None — узла в конфиге нет.
-fn install_brain(state: &AppState) -> Option<String> {
+fn install_brain(state: &AppState, new_tunnel: bool) -> Option<String> {
     let settings = state.settings.read().clone();
     let mut guard = state.balancer.lock();
     let active = state.resolve_active_id();
@@ -1053,6 +1060,9 @@ fn install_brain(state: &AppState) -> Option<String> {
     let mut brain = Brain::new(cfg, primary, candidates);
     if let Some(old) = guard.as_ref() {
         brain = brain.inherit(old);
+    }
+    if new_tunnel {
+        brain.probe_routed_now();
     }
     let routed = brain.routed().to_string();
     *guard = Some(brain);
@@ -1081,7 +1091,7 @@ fn apply_balancer_settings(app: &AppHandle) {
         set_status(app, |s| s.active_id = routed);
     }
     let strategy = state.settings.read().balancer;
-    install_brain(&state);
+    install_brain(&state, false);
     if strategy == Balancer::Manual {
         log_line(app, "info", "балансировщик выключен: сервер выбирается вручную");
     } else {
@@ -1144,16 +1154,17 @@ async fn nap(app: &AppHandle, wait: Duration) {
 
 /// Измерить узлы через ядро — один запрос на узел, все разом.
 async fn probe_tags(app: &AppHandle, api: &ClashApi, tags: &[String]) -> Vec<(String, Option<u32>)> {
-    let url = {
+    let (url, warm) = {
         let state = app.state::<AppState>();
         let url = state.settings.read().latency_url.clone();
-        url
+        let warm = state.status.read().link != Link::Connecting;
+        (url, warm)
     };
     let mut tasks = Vec::with_capacity(tags.len());
     for tag in tags {
         let (api, url, tag) = (api.clone(), url.clone(), tag.clone());
         tasks.push(tokio::spawn(async move {
-            let value = api.delay(&tag, &url, 5000).await.unwrap_or(None);
+            let value = api.measure_delay(&tag, &url, 5000, warm).await.unwrap_or(None);
             (tag, value)
         }));
     }
@@ -1246,9 +1257,6 @@ async fn apply_switch(app: &AppHandle, api: &ClashApi, session: u64, from: &str,
 /// включить на ходу.
 fn spawn_balancer(app: AppHandle, session: u64) {
     tauri::async_runtime::spawn(async move {
-        // Секунда ядру на собственный стартовый обход; дольше ждать незачем —
-        // экран показывает «Подключение…», пока сторож не проверит сервер.
-        tokio::time::sleep(Duration::from_secs(1)).await;
         loop {
             let (api, still_ours) = {
                 let state = app.state::<AppState>();
@@ -1333,12 +1341,18 @@ fn spawn_balancer(app: AppHandle, session: u64) {
 #[tauri::command]
 pub async fn get_snapshot(app: AppHandle) -> Result<Snapshot> {
     let state = app.state::<AppState>();
-    if state.status.read().state != ConnState::Connected {
+    let (connection, running_version) = {
+        let status = state.status.read();
+        (status.state, status.core_version.clone())
+    };
+    if matches!(connection, ConnState::Disconnected | ConnState::Error) {
         let _ = state.sync_core_engine();
     }
-    let core_version = {
+    let core_version = if running_version.is_empty() {
         let core = state.core.lock();
         core.version().unwrap_or_else(|_| "недоступно".into())
+    } else {
+        running_version
     };
 
     {
@@ -1426,6 +1440,7 @@ async fn connect_inner(app: AppHandle) -> Result<()> {
     set_status(&app, |s| {
         s.state = ConnState::Connecting;
         s.message.clear();
+        s.core_version.clear();
         s.tunnel_mode = tunnel_mode;
         // Report the node the core will actually use, which may differ from the
         // pin when that server has since been removed.
@@ -1458,9 +1473,12 @@ async fn connect_inner(app: AppHandle) -> Result<()> {
         );
     }
     warn_about_awg_core(&app);
+    if app.state::<AppState>().session.load(Ordering::SeqCst) != session {
+        return Ok(());
+    }
 
     // ---- generate + validate + spawn -------------------------------------
-    let start_result: Result<u32> = (|| {
+    let start_result = (|| -> Result<u64> {
         // A still-running core keeps routing with the rules of its old config
         // while the new engines come up; an Xray node added since then would
         // loop through it. Take the tunnel down before Xray starts dialling.
@@ -1482,23 +1500,16 @@ async fn connect_inner(app: AppHandle) -> Result<()> {
             build_and_write(&state, &xray_ports, &sets.available)?;
         }
 
-        let config_path = state.paths.config_file.clone();
-        let pid_path = state.paths.pid_file.clone();
-        let log_app = app.clone();
-
-        let mut core = state.core.lock();
-        core.stop();
-        let pid = core.start(&config_path, move |line: LogLine| {
-            let _ = log_app.emit(EVT_LOG, line);
-        })?;
-        let _ = std::fs::write(&pid_path, pid.to_string());
-        Ok(pid)
+        start_prepared_core(&app)
     })();
 
-    if let Err(e) = start_result {
-        shutdown(&app, &e.to_string());
-        return Err(e);
-    }
+    let log_seq = match start_result {
+        Ok(log_seq) => log_seq,
+        Err(e) => {
+            shutdown(&app, &failure_detail(&e.to_string()));
+            return Err(e);
+        }
+    };
 
     // ---- wait for the control plane --------------------------------------
     let secret = {
@@ -1507,10 +1518,36 @@ async fn connect_inner(app: AppHandle) -> Result<()> {
     };
     let api = ClashApi::new(clash_port, &secret);
 
-    if let Err(detail) = await_control_plane(&app, &api).await {
-        shutdown(&app, &detail);
-        return Err(AppError::msg(detail));
+    let ready = await_control_plane(&app, &api, log_seq).await;
+    #[cfg(windows)]
+    let ready = match ready {
+        Err(detail)
+            if crate::core::log::is_wintun_adapter_conflict(&detail)
+                && app.state::<AppState>().session.load(Ordering::SeqCst) == session =>
+        {
+            log_line(&app, "warn", "конфликт адаптера Wintun — повторяю запуск ядра");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if app.state::<AppState>().session.load(Ordering::SeqCst) != session {
+                return Ok(());
+            }
+            match start_prepared_core(&app) {
+                Ok(log_seq) => await_control_plane(&app, &api, log_seq).await,
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        ready => ready,
+    };
+    if app.state::<AppState>().session.load(Ordering::SeqCst) != session {
+        return Ok(());
     }
+    let version = match ready {
+        Ok(version) => version,
+        Err(detail) => {
+            let detail = failure_detail(&detail);
+            shutdown(&app, &detail);
+            return Err(AppError::msg(detail));
+        }
+    };
 
     // Ядро хранит режим в cache.db и при старте поднимает прошлый поверх
     // `default_mode`. Global стоит выше всех правил пользователя, так что один
@@ -1520,11 +1557,27 @@ async fn connect_inner(app: AppHandle) -> Result<()> {
     if let Err(e) = api.set_mode("Rule").await {
         log_line(&app, "warn", format!("не удалось сбросить режим маршрутизации ({e})"));
     }
+    if app.state::<AppState>().session.load(Ordering::SeqCst) != session {
+        return Ok(());
+    }
     set_status(&app, |s| s.mode = "Rule".into());
 
-    attach_session(&app, session, api, tunnel_mode, mixed_port, now_ms()).await?;
+    attach_session(&app, session, api, tunnel_mode, mixed_port, now_ms(), &version).await?;
     spawn_rule_set_retry(app, session, &split, &sets.available, mixed_port);
     Ok(())
+}
+
+fn start_prepared_core(app: &AppHandle) -> Result<u64> {
+    let state = app.state::<AppState>();
+    let log_app = app.clone();
+    let mut core = state.core.lock();
+    core.stop();
+    let log_seq = core.logs.lock().next_seq();
+    let pid = core.start(&state.paths.config_file, move |line: LogLine| {
+        let _ = log_app.emit(EVT_LOG, line);
+    })?;
+    let _ = std::fs::write(&state.paths.pid_file, pid.to_string());
+    Ok(log_seq)
 }
 
 /// Всё после того, как панель ядра ответила: стартовый узел для селектора,
@@ -1537,6 +1590,7 @@ async fn attach_session(
     tunnel_mode: TunnelMode,
     mixed_port: u16,
     since_ms: i64,
+    version: &str,
 ) -> Result<()> {
     {
         let state = app.state::<AppState>();
@@ -1550,7 +1604,7 @@ async fn attach_session(
     // перезапуска ядра; без него — выбранный сервер.
     let (initial_tag, initial_id) = {
         let state = app.state::<AppState>();
-        let tag = install_brain(&state).or_else(|| {
+        let tag = install_brain(&state, true).or_else(|| {
             let active = state.resolve_active_id();
             state.tags.read().get(&active).cloned()
         });
@@ -1562,6 +1616,9 @@ async fn attach_session(
             log_line(app, "warn", format!("не удалось указать стартовый сервер ({e})"));
         }
     }
+    if app.state::<AppState>().session.load(Ordering::SeqCst) != session {
+        return Ok(());
+    }
 
     // ---- post-connect wiring ---------------------------------------------
     if tunnel_mode == TunnelMode::SystemProxy {
@@ -1571,13 +1628,19 @@ async fn attach_session(
         }
     }
 
+    let version = match version.trim() {
+        "" => String::new(),
+        version if version.contains(" version ") => version.to_string(),
+        version => format!("sing-box version {}", version.trim_start_matches(['v', 'V'])),
+    };
     set_status(app, |s| {
         s.state = ConnState::Connected;
         s.message.clear();
         s.since_ms = Some(since_ms);
+        s.core_version = version;
         s.routed_id = initial_id.unwrap_or_default();
         // Туннель поднят, но «Подключено» на экране появится после первой
-        // удачной проверки сервера — её сделает сторож через секунду-другую.
+        // удачной проверки сервера.
         s.link = Link::Connecting;
         s.system_proxy = tunnel_mode == TunnelMode::SystemProxy;
     });
@@ -1793,14 +1856,17 @@ pub async fn adopt_running_tunnel(app: &AppHandle) -> bool {
     }
 
     let api = ClashApi::new(port, &secret);
-    if api.version().await.is_err() {
-        log_line(
-            app,
-            "warn",
-            "туннель поднят без приложения, но панель ядра не отвечает — перезапускаю",
-        );
-        return connect_inner(app.clone()).await.is_ok();
-    }
+    let version = match api.version().await {
+        Ok(version) => version,
+        Err(_) => {
+            log_line(
+                app,
+                "warn",
+                "туннель поднят без приложения, но панель ядра не отвечает — перезапускаю",
+            );
+            return connect_inner(app.clone()).await.is_ok();
+        }
+    };
 
     let (session, active) = {
         let state = app.state::<AppState>();
@@ -1828,7 +1894,7 @@ pub async fn adopt_running_tunnel(app: &AppHandle) -> bool {
     } else {
         now_ms()
     };
-    let attached = attach_session(app, session, api, TunnelMode::Tun, 0, since)
+    let attached = attach_session(app, session, api, TunnelMode::Tun, 0, since, &version)
         .await
         .is_ok();
     if attached {
@@ -2021,7 +2087,7 @@ pub async fn set_active_server(app: AppHandle, id: String) -> Result<bool> {
         // Сторож переезжает на новый узел; без ядра тегов нет и сторожить нечего.
         let connected = state.status.read().state == ConnState::Connected;
         if connected {
-            install_brain(&state);
+            install_brain(&state, false);
         }
         let tag = state.tags.read().get(&id).cloned();
         let api = state.clash.read().clone();

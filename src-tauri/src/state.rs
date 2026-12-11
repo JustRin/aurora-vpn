@@ -70,6 +70,8 @@ pub struct Status {
     pub message: String,
     /// Unix milliseconds of the moment the tunnel came up, for the uptime clock.
     pub since_ms: Option<i64>,
+    /// Version reported by the control API of the running core.
+    pub core_version: String,
     pub mode: String,
     pub tunnel_mode: TunnelMode,
     /// Сервер, выбранный пользователем: у балансировщика — основной.
@@ -108,6 +110,7 @@ impl Default for Status {
             state: ConnState::Disconnected,
             message: String::new(),
             since_ms: None,
+            core_version: String::new(),
             mode: "Rule".into(),
             tunnel_mode: TunnelMode::default(),
             active_id: String::new(),

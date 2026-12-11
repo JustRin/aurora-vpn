@@ -142,8 +142,14 @@ class VpnPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun stop(invoke: Invoke) {
         // Rust's own decision: no reason to record, it already knows.
-        VpnState.service?.stopTunnel(StopReason.NONE)
-        invoke.resolve(JSObject().put("ok", true))
+        val service = VpnState.service
+        if (service == null) {
+            invoke.resolve(JSObject().put("ok", true))
+        } else {
+            service.stopTunnel(StopReason.NONE) {
+                invoke.resolve(JSObject().put("ok", true))
+            }
+        }
     }
 
     @Command

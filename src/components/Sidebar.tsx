@@ -155,7 +155,7 @@ export function Sidebar({
 }) {
   const t = useT();
   const nodeCount = useStore((s) => s.nodes.length);
-  const coreVersion = useStore((s) => s.coreVersion);
+  const coreVersion = useStore((s) => s.status.coreVersion || s.coreVersion);
   const appVersion = useStore((s) => s.appVersion);
   const elevated = useStore((s) => s.status.elevated);
   const activeNav: PageId = page === "stats" ? "dashboard" : page;

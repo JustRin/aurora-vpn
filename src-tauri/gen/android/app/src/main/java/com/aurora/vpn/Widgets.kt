@@ -28,9 +28,16 @@ fun currentWidgetState(): WidgetState {
     return when (VpnState.phase) {
         Phase.STARTING -> WidgetState.CONNECTING
         Phase.RUNNING -> when {
-            rust.state == "connecting" -> WidgetState.CONNECTING
-            rust.state == "connected" && rust.link == "down" -> WidgetState.NO_LINK
-            else -> WidgetState.ON
+            VpnState.rustTracksTunnel(rust) -> when (rust.link) {
+                "up" -> WidgetState.ON
+                "down" -> WidgetState.NO_LINK
+                else -> WidgetState.CONNECTING
+            }
+            else -> when (VpnState.standaloneLink) {
+                TunnelLink.UP -> WidgetState.ON
+                TunnelLink.DOWN -> WidgetState.NO_LINK
+                TunnelLink.CONNECTING -> WidgetState.CONNECTING
+            }
         }
         Phase.IDLE ->
             if (VpnState.lastError.isNotEmpty() || rust.state == "error") WidgetState.ERROR

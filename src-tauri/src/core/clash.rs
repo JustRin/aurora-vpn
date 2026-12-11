@@ -312,11 +312,22 @@ impl ClashApi {
     /// Measure a single outbound. `Ok(None)` means the node answered but failed
     /// the probe, which the UI shows as "недоступен" rather than an error toast.
     pub async fn delay(&self, tag: &str, url: &str, timeout_ms: u32) -> Result<Option<u32>> {
+        self.measure_delay(tag, url, timeout_ms, true).await
+    }
+
+    pub async fn measure_delay(
+        &self,
+        tag: &str,
+        url: &str,
+        timeout_ms: u32,
+        warm: bool,
+    ) -> Result<Option<u32>> {
         let encoded = urlencode(tag);
+        let warm = if warm { "" } else { "&warm=false" };
         let response = self
             .request(
                 reqwest::Method::GET,
-                &format!("/proxies/{encoded}/delay?timeout={timeout_ms}&url={}", urlencode(url)),
+                &format!("/proxies/{encoded}/delay?timeout={timeout_ms}&url={}{warm}", urlencode(url)),
             )
             // Give the HTTP call more room than the probe itself, so a slow node
             // reports as slow instead of as a transport error.

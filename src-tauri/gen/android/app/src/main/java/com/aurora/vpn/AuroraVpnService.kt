@@ -8,8 +8,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.IpPrefix
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
@@ -22,16 +25,22 @@ import io.nekohasekai.libbox.SystemProxyStatus
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 private const val TAG = "AuroraVpnService"
 private const val CHANNEL_TUNNEL = "vpn"
 private const val CHANNEL_ALERTS = "vpn-alerts"
 private const val NOTIFICATION_ID = 1
+private const val PROBE_TIMEOUT_MS = 5000
 
 /**
  * Foreground service that owns the tunnel.
@@ -46,6 +55,14 @@ private const val NOTIFICATION_ID = 1
  * сохранённый конфиг и движок автономно, без запущенного Tauri/WebView.
  */
 class AuroraVpnService : VpnService(), CommandServerHandler {
+    private val main = Handler(Looper.getMainLooper())
+    private val lifecycleLock = Any()
+
+    private val launchId = AtomicLong()
+    private val stopRequested = AtomicLong(-1)
+
+    // Accessed on the main thread.
+    private var notificationState: WidgetState? = null
 
     // ---- libbox state ----
     @Volatile
@@ -167,76 +184,83 @@ class AuroraVpnService : VpnService(), CommandServerHandler {
     }
 
     private fun launch(configPath: String, engine: String, external: Boolean) {
-        VpnState.phase = Phase.STARTING
-        VpnState.engine = engine
-        VpnState.stopReason = StopReason.NONE
-        VpnState.lastError = ""
-        VpnState.lastErrorHint = 0
+        val id = synchronized(lifecycleLock) {
+            VpnState.phase = Phase.STARTING
+            VpnState.engine = engine
+            VpnState.stopReason = StopReason.NONE
+            VpnState.lastError = ""
+            VpnState.lastErrorHint = 0
+            VpnState.standaloneLink = TunnelLink.CONNECTING
+            launchId.incrementAndGet()
+        }
         TunnelBus.changed(this)
 
-        if (engine == "aura") {
-            launchAura(configPath, external)
-        } else {
-            launchLibbox(configPath, external)
+        thread(name = "vpn-start") {
+            synchronized(lifecycleLock) {
+                if (!isCurrentLaunch(id)) return@synchronized
+                try {
+                    val content = File(configPath).readText()
+                    val root = JSONObject(content)
+                    if (engine == "aura") {
+                        startAura(configPath, root)
+                    } else {
+                        startLibbox(content)
+                    }
+                    if (!isCurrentLaunch(id)) return@synchronized
+
+                    VpnState.startedAtMs = System.currentTimeMillis()
+                    VpnState.startedAtElapsed = SystemClock.elapsedRealtime()
+                    VpnState.traffic = Traffic()
+                    VpnState.phase = Phase.RUNNING
+                    if (!external) VpnState.finishStart(null)
+                    TunnelBus.changed(this)
+                    if (external) {
+                        if (VpnState.sink == null) checkStandaloneLink(root, id)
+                        VpnState.emit("started", mapOf("source" to "external"))
+                    }
+                } catch (e: Exception) {
+                    if (!isCurrentLaunch(id)) return@synchronized
+                    val message = e.message ?: e.toString()
+                    Log.e(TAG, "$engine start failed: $message")
+                    VpnState.lastError = message
+                    appendFatalToLog(configPath, message)
+                    if (!external) VpnState.finishStart(message)
+                    stopTunnelLocked(StopReason.ERROR)
+                }
+            }
         }
     }
 
+    private fun isCurrentLaunch(id: Long): Boolean =
+        launchId.get() == id && stopRequested.get() != id
+
     // ------------------------------------------------------------- Aura engine
 
-    private fun launchAura(configPath: String, external: Boolean) {
-        thread(name = "aura-start") {
-            try {
-                // Снимаем прежний движок (мог работать libbox или прошлый Aura).
-                closeBoxKeepStarting()
+    private fun startAura(configPath: String, root: JSONObject) {
+        stopAuraOnly()
+        stopLibboxOnly()
+        val logPath = root.optJSONObject("log")?.optString("output")
+            ?.takeIf { it.isNotEmpty() }
+            ?: File(File(configPath).parentFile, "core.log").absolutePath
 
-                val content = File(configPath).readText()
-                val root = JSONObject(content)
-                val logPath = root.optJSONObject("log")?.optString("output")
-                    ?.takeIf { it.isNotEmpty() }
-                    ?: File(File(configPath).parentFile, "core.log").absolutePath
+        val pfd = openAuraTun(root)
+        swapAuraTun(pfd)
 
-                val pfd = openAuraTun(root)
-                swapAuraTun(pfd)
-
-                val monitor = DefaultNetworkMonitor(this) { _, _, _, changedNetwork ->
-                    if (changedNetwork && auraRunning) {
-                        try {
-                            AuraNative.notifyNetworkChange()
-                        } catch (e: Exception) {
-                            Log.w(TAG, "notifyNetworkChange: ${e.message}")
-                        }
-                    }
+        val monitor = DefaultNetworkMonitor(this) { _, _, _, changedNetwork ->
+            if (changedNetwork && auraRunning) {
+                try {
+                    AuraNative.notifyNetworkChange()
+                } catch (e: Exception) {
+                    Log.w(TAG, "notifyNetworkChange: ${e.message}")
                 }
-                auraMonitor = monitor
-                monitor.start()
-
-                val err = AuraNative.start(configPath, pfd.fd, logPath, this)
-                if (err != null) {
-                    throw IllegalStateException(err)
-                }
-
-                auraRunning = true
-                VpnState.engine = "aura"
-                VpnState.startedAtMs = System.currentTimeMillis()
-                VpnState.startedAtElapsed = SystemClock.elapsedRealtime()
-                VpnState.traffic = Traffic()
-                VpnState.phase = Phase.RUNNING
-                VpnState.lastError = ""
-                VpnState.finishStart(null)
-                TunnelBus.changed(this)
-                if (external) {
-                    VpnState.emit("started", mapOf("source" to "external"))
-                }
-                syncStats()
-            } catch (e: Exception) {
-                val message = e.message ?: e.toString()
-                Log.e(TAG, "aura start failed: $message")
-                VpnState.lastError = message
-                appendFatalToLog(configPath, message)
-                VpnState.finishStart(message)
-                stopTunnel(StopReason.ERROR)
             }
         }
+        auraMonitor = monitor
+        monitor.start()
+
+        val error = AuraNative.start(configPath, pfd.fd, logPath, this)
+        if (error != null) throw IllegalStateException(error)
+        auraRunning = true
     }
 
     private fun openAuraTun(root: JSONObject): ParcelFileDescriptor {
@@ -374,46 +398,18 @@ class AuroraVpnService : VpnService(), CommandServerHandler {
 
     // ------------------------------------------------------------- libbox engine
 
-    private fun launchLibbox(configPath: String, external: Boolean) {
-        thread(name = "libbox-start") {
-            try {
-                // Если до этого работал Aura — останавливаем его и освобождаем TUN.
-                if (auraRunning || auraTun != null) {
-                    stopAuraOnly()
-                }
-                ensureLibbox()
-
-                val content = File(configPath).readText()
-                val server = this.server ?: run {
-                    val platform = BoxPlatform(this)
-                    this.platform = platform
-                    Libbox.newCommandServer(this, platform).also {
-                        this.server = it
-                        openCommandSocket(it)
-                    }
-                }
-                server.startOrReloadService(content, OverrideOptions())
-                VpnState.engine = "sing-box"
-                VpnState.startedAtMs = System.currentTimeMillis()
-                VpnState.startedAtElapsed = SystemClock.elapsedRealtime()
-                VpnState.traffic = Traffic()
-                VpnState.phase = Phase.RUNNING
-                VpnState.lastError = ""
-                VpnState.finishStart(null)
-                TunnelBus.changed(this)
-                if (external) {
-                    VpnState.emit("started", mapOf("source" to "external"))
-                }
-                syncStats()
-            } catch (e: Exception) {
-                val message = e.message ?: e.toString()
-                Log.e(TAG, "libbox start failed: $message")
-                VpnState.lastError = message
-                appendFatalToLog(configPath, message)
-                VpnState.finishStart(message)
-                stopTunnel(StopReason.ERROR)
+    private fun startLibbox(content: String) {
+        stopAuraOnly()
+        ensureLibbox()
+        val server = this.server ?: run {
+            val platform = BoxPlatform(this)
+            this.platform = platform
+            Libbox.newCommandServer(this, platform).also {
+                this.server = it
+                openCommandSocket(it)
             }
         }
+        server.startOrReloadService(content, OverrideOptions())
     }
 
     private fun openCommandSocket(server: CommandServer) {
@@ -421,6 +417,60 @@ class AuroraVpnService : VpnService(), CommandServerHandler {
             server.start()
         } catch (e: Exception) {
             Log.w(TAG, "command socket unavailable: ${e.message}")
+        }
+    }
+
+    /** A cold start from the tile or widget has no Tauri runtime to check the link. */
+    private fun checkStandaloneLink(config: JSONObject, id: Long) {
+        val clash = config.optJSONObject("experimental")?.optJSONObject("clash_api")
+        val port = clash?.optString("external_controller")?.takeIf { it.startsWith("127.0.0.1:") }
+            ?.substringAfter(':')?.toIntOrNull()?.takeIf { it in 1..65535 }
+        val secret = clash?.optString("secret").orEmpty()
+        if (port == null || secret.any { it == '\r' || it == '\n' }) {
+            VpnState.standaloneLink = TunnelLink.DOWN
+            TunnelBus.changed(this)
+            return
+        }
+
+        val outbounds = config.optJSONArray("outbounds") ?: JSONArray()
+        val url = (0 until outbounds.length()).firstNotNullOfOrNull { index ->
+            outbounds.optJSONObject(index)?.takeIf { it.optString("tag") == "auto" }
+                ?.optString("url")?.takeIf { it.isNotEmpty() }
+        } ?: "http://www.gstatic.com/generate_204"
+        val path = "/proxies/proxy/delay?timeout=$PROBE_TIMEOUT_MS&warm=false&url=${Uri.encode(url)}"
+        val request = "GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n" +
+            "Authorization: Bearer $secret\r\nConnection: close\r\n\r\n"
+
+        thread(name = "vpn-link-check", isDaemon = true) {
+            var misses = 0
+            while (isCurrentLaunch(id) && !VpnState.rustTracksTunnel()) {
+                val ready = probeLoopback(port, request)
+                if (ready || ++misses == 2) {
+                    main.post {
+                        if (!isCurrentLaunch(id) || VpnState.rustTracksTunnel()) return@post
+                        VpnState.standaloneLink = if (ready) TunnelLink.UP else TunnelLink.DOWN
+                        TunnelBus.changed(this)
+                    }
+                }
+                if (ready) return@thread
+                Thread.sleep(if (misses < 2) 5000L else 20000L)
+            }
+        }
+    }
+
+    private fun probeLoopback(port: Int, request: String): Boolean {
+        // The authenticated controller is loopback-only. A socket avoids the
+        // system HTTP proxy and the app's cleartext policy for remote URLs.
+        return try {
+            Socket(Proxy.NO_PROXY).use { socket ->
+                socket.connect(InetSocketAddress("127.0.0.1", port), 1000)
+                socket.soTimeout = PROBE_TIMEOUT_MS + 1000
+                socket.getOutputStream().write(request.toByteArray(Charsets.UTF_8))
+                val status = socket.getInputStream().bufferedReader().readLine()
+                status?.split(' ', limit = 3)?.getOrNull(1) == "200"
+            }
+        } catch (_: IOException) {
+            false
         }
     }
 
@@ -509,13 +559,32 @@ class AuroraVpnService : VpnService(), CommandServerHandler {
     }
 
     override fun onDestroy() {
-        closeBox()
-        VpnState.service = null
+        synchronized(lifecycleLock) {
+            closeBox()
+            if (VpnState.service === this) VpnState.service = null
+        }
         super.onDestroy()
     }
 
-    fun stopTunnel(reason: String) {
+    fun stopTunnel(reason: String, onStopped: () -> Unit = {}) {
+        val id = launchId.get()
+        stopRequested.accumulateAndGet(id, ::maxOf)
+        thread(name = "vpn-stop") {
+            try {
+                synchronized(lifecycleLock) {
+                    if (launchId.get() == id) stopTunnelLocked(reason)
+                }
+            } finally {
+                onStopped()
+            }
+        }
+    }
+
+    private fun stopTunnelLocked(reason: String) {
         val wasUp = VpnState.phase != Phase.IDLE || server != null || auraRunning
+        if (VpnState.phase == Phase.STARTING) {
+            VpnState.finishStart("запуск VPN остановлен")
+        }
         closeBox()
         if (wasUp) {
             VpnState.stopReason = reason
@@ -569,13 +638,8 @@ class AuroraVpnService : VpnService(), CommandServerHandler {
         platform = null
     }
 
-    /** Останавливает оба движка перед новым стартом, не сбрасывая `Phase.STARTING`. */
-    private fun closeBoxKeepStarting() {
-        stopAuraOnly()
-        stopLibboxOnly()
-    }
-
     private fun closeBox() {
+        launchId.incrementAndGet()
         stopAuraOnly()
         stopLibboxOnly()
         VpnState.phase = Phase.IDLE
@@ -586,7 +650,10 @@ class AuroraVpnService : VpnService(), CommandServerHandler {
     // ------------------------------------------------- CommandServerHandler
 
     override fun serviceStop() {
-        stopTunnel(StopReason.CORE)
+        val id = launchId.get()
+        main.post {
+            if (isCurrentLaunch(id)) stopTunnel(StopReason.CORE)
+        }
     }
 
     override fun serviceReload() {
@@ -614,7 +681,38 @@ class AuroraVpnService : VpnService(), CommandServerHandler {
                 ),
             )
         }
+        val state = if (VpnState.phase == Phase.RUNNING) currentWidgetState() else WidgetState.CONNECTING
+        val notification = tunnelNotification(state)
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+        notificationState = state
+    }
 
+    fun refreshNotification() {
+        main.post {
+            if (VpnState.service !== this || VpnState.phase == Phase.IDLE) return@post
+            val state = currentWidgetState()
+            if (state == WidgetState.OFF || state == WidgetState.ERROR) return@post
+            if (state == notificationState) return@post
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.notify(NOTIFICATION_ID, tunnelNotification(state))
+            notificationState = state
+        }
+    }
+
+    private fun tunnelNotification(state: WidgetState): Notification {
+        val message = when (state) {
+            WidgetState.ON -> R.string.vpn_active
+            WidgetState.NO_LINK -> R.string.widget_state_no_link
+            else -> R.string.widget_state_connecting
+        }
         val open = PendingIntent.getActivity(
             this,
             0,
@@ -634,26 +732,17 @@ class AuroraVpnService : VpnService(), CommandServerHandler {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
-        val notification = builder
+        return builder
             .setContentTitle("Aurora VPN")
-            .setContentText(getString(R.string.vpn_active))
+            .setContentText(getString(message))
             .setSmallIcon(R.drawable.ic_notification)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setContentIntent(open)
             .addAction(
                 Notification.Action.Builder(null, getString(R.string.vpn_disconnect), stop).build(),
             )
             .build()
-
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
     }
 
     /** Rule actions (`notify`) surfaced by libbox. */

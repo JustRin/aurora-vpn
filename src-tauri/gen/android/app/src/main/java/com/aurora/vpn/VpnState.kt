@@ -6,6 +6,8 @@ import java.util.concurrent.atomic.AtomicReference
 /** Where the tunnel is in its life, as seen by the service itself. */
 enum class Phase { IDLE, STARTING, RUNNING }
 
+enum class TunnelLink { CONNECTING, UP, DOWN }
+
 /**
  * Who brought the tunnel down. Reported to Rust through `status`, so it can
  * tell a click on «Отключить» from a crash — the difference between a clean
@@ -83,12 +85,18 @@ object VpnState {
     /** Same moment on the `elapsedRealtime` clock, which is what a widget Chronometer counts from. */
     @Volatile var startedAtElapsed = 0L
 
+    @Volatile var standaloneLink = TunnelLink.CONNECTING
+
     @Volatile var traffic = Traffic()
 
     /** Outbound the selector currently routes through, straight from libbox. */
     @Volatile var selectedTag = ""
 
     @Volatile var rust = RustStatus()
+
+    fun rustTracksTunnel(status: RustStatus = rust): Boolean {
+        return status.state == "connected" && status.sinceMs >= startedAtMs
+    }
 
     /** The live service instance, when the tunnel is up or coming up. */
     @Volatile var service: AuroraVpnService? = null

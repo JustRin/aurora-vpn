@@ -242,7 +242,9 @@ export function Dashboard() {
             )}
 
             {status.message ? (
-              <div className="hero-note">{status.message}</div>
+              <div className={status.state === "error" ? "hero-note danger" : "hero-note"}>
+                {status.message}
+              </div>
             ) : connected ? (
               <div style={{ marginTop: 10, display: "flex", gap: 8, alignItems: "center" }}>
                 <span className="uptime-chip">

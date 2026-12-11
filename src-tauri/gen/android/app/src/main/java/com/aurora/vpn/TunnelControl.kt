@@ -126,7 +126,10 @@ object TunnelBus {
         val app = context.applicationContext
         WidgetUpdater.updateAll(app)
         AuroraTileService.refresh()
-        VpnState.service?.syncStats()
+        VpnState.service?.let {
+            it.refreshNotification()
+            it.syncStats()
+        }
     }
 
     /** A fresh traffic sample: only the widgets that show numbers care. */

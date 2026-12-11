@@ -45,15 +45,9 @@ class AuroraTileService : TileService() {
         }
     }
 
-    /**
-     * Off first, then the stop: tearing the box down blocks this thread for
-     * as long as libbox takes to close, and the tile should not sit there
-     * lit while it does.
-     */
     private fun disconnect() {
         render(WidgetState.OFF)
         TunnelControl.stop()
-        render()
     }
 
     private fun openApp() {

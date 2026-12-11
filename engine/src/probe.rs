@@ -35,11 +35,10 @@ fn parse_url(url: &str) -> Option<ProbeUrl> {
     (!host.is_empty()).then(|| ProbeUrl { https, host: host.to_string(), port, path: path.to_string() })
 }
 
-async fn request(stream: &mut BoxStream, url: &ProbeUrl) -> io::Result<u16> {
-    // keep-alive и ответ дочитывается целиком: по этому же соединению пойдёт
-    // второй запрос, и именно он засчитывается (см. `delay`).
+async fn request(stream: &mut BoxStream, url: &ProbeUrl, keep_alive: bool) -> io::Result<u16> {
+    let connection = if keep_alive { "keep-alive" } else { "close" };
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: {connection}\r\n\r\n",
         url.path, url.host
     );
     stream.write_all(req.as_bytes()).await?;
@@ -67,6 +66,10 @@ async fn request(stream: &mut BoxStream, url: &ProbeUrl) -> io::Result<u16> {
         .and_then(|code| code.parse().ok())
         .ok_or_else(|| invalid("замер: не HTTP-ответ"))?;
 
+    if !keep_alive {
+        return Ok(status);
+    }
+
     // Сколько тела ещё в пути. Без длины и не 204/304 неизвестно, где ответ
     // кончается, — тогда второй запрос по этому соединению не сделать.
     let length = head
@@ -90,6 +93,16 @@ async fn request(stream: &mut BoxStream, url: &ProbeUrl) -> io::Result<u16> {
 }
 
 pub async fn delay(ctx: &Arc<Context>, tag: &str, url: &str, timeout_ms: u32) -> io::Result<u32> {
+    measure(ctx, tag, url, timeout_ms, true).await
+}
+
+pub async fn measure(
+    ctx: &Arc<Context>,
+    tag: &str,
+    url: &str,
+    timeout_ms: u32,
+    warm: bool,
+) -> io::Result<u32> {
     let url = parse_url(url).ok_or_else(|| other("замер: неверный адрес"))?;
     let (leaf, _) = ctx.outbounds.leaf(tag).ok_or_else(|| other(format!("нет исходящего {tag}")))?;
     let target = Target::new(&url.host, url.port);
@@ -112,12 +125,14 @@ pub async fn delay(ctx: &Arc<Context>, tag: &str, url: &str, timeout_ms: u32) ->
         // протоколов они откладываются до первой записи), TLS и дозвон до цели
         // остаются за скобками. В зачёт идёт второй — один круг «клиент →
         // сервер → цель», как у speedtest и Hiddify, а не два-три.
-        let status = request(&mut stream, &url).await?;
-        if status >= 500 {
-            return Err(other(format!("замер: HTTP {status}")));
+        if warm {
+            let status = request(&mut stream, &url, true).await?;
+            if status >= 500 {
+                return Err(other(format!("замер: HTTP {status}")));
+            }
         }
         let started = Instant::now();
-        let status = request(&mut stream, &url).await?;
+        let status = request(&mut stream, &url, false).await?;
         if status >= 500 {
             return Err(other(format!("замер: HTTP {status}")));
         }
@@ -142,5 +157,32 @@ mod tests {
         assert_eq!((u.port, u.path.as_str()), (8080, "/"));
         assert!(parse_url("ftp://x").is_none());
         assert!(parse_url("nonsense").is_none());
+    }
+
+    #[tokio::test]
+    async fn startup_probe_accepts_a_server_that_closes_after_one_response() {
+        use tokio::io::AsyncBufReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/health", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = tokio::io::BufReader::new(&mut stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap() != 0 && line != "\r\n" {
+                    line.clear();
+                }
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+        let (ctx, _) = crate::engine::build(&crate::config::Config::default()).unwrap();
+
+        assert!(delay(&ctx, "direct", &url, 1000).await.is_err());
+        assert!(measure(&ctx, "direct", &url, 1000, false).await.is_ok());
+        server.await.unwrap();
     }
 }

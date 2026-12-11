@@ -132,6 +132,7 @@ export const useStore = create<AppStore>((set, get) => ({
     state: "disconnected",
     message: "",
     sinceMs: null,
+    coreVersion: "",
     mode: "Rule",
     tunnelMode: "tun",
     activeId: "",

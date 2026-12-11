@@ -81,6 +81,12 @@ pub fn check(path: &Path) -> Result<Vec<(String, String)>, String> {
     engine::build(&cfg).map(|(_, skipped)| skipped)
 }
 
+/// Проверить совместимость исходящих без загрузки DNS и наборов правил.
+pub fn check_outbounds(path: &Path) -> Result<Vec<(String, String)>, String> {
+    let cfg = config::load(path)?;
+    Ok(outbound::Outbounds::build(&cfg.outbounds, &cfg.endpoints).1)
+}
+
 /// Паника в разборе чужих байтов остаётся внутри задачи соединения — но в журнал
 /// попасть обязана, иначе соединение просто молча исчезнет.
 fn log_panics() {

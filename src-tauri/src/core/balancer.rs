@@ -332,6 +332,10 @@ impl Brain {
         // Новый узел проверяется сразу, а не по расписанию: «Переподключение»
         // на экране должно смениться «Подключено» через секунду, а не через
         // двадцать. Замеры при этом остаются — только срок следующей проверки.
+        self.probe_routed_now();
+    }
+
+    pub fn probe_routed_now(&mut self) {
         if let Some(health) = self.health.get_mut(&self.routed) {
             health.probed_at = None;
         }
@@ -709,6 +713,18 @@ mod tests {
         assert_eq!(b.next(clock.at(0)), probe(&tags));
         let results: Vec<_> = others.iter().map(|(t, ms)| ok(t, *ms)).collect();
         b.report_batch(&results, clock.at(1));
+    }
+
+    #[test]
+    fn a_reconnected_tunnel_checks_its_server_even_with_a_recent_sample() {
+        let clock = Clock::new();
+        let mut previous = brain(Balancer::Manual, "A", &[]);
+        previous.report_batch(&[ok("A", 60)], clock.at(0));
+        let mut reconnected = brain(Balancer::Manual, "A", &[]).inherit(&previous);
+        assert!(matches!(reconnected.next(clock.at(1)), Step::Idle(_)));
+
+        reconnected.probe_routed_now();
+        assert_eq!(reconnected.next(clock.at(1)), probe(&["A"]));
     }
 
     #[test]

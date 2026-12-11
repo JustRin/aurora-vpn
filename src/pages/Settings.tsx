@@ -65,7 +65,7 @@ export function Settings() {
   const rootCommand = useStore((s) => s.rootCommand);
   const toast = useStore((s) => s.toast);
   const appVersion = useStore((s) => s.appVersion);
-  const coreVersion = useStore((s) => s.coreVersion);
+  const coreVersion = useStore((s) => s.status.coreVersion || s.coreVersion);
 
   const [askElevate, setAskElevate] = useState(false);
   const [tab, setTab] = useState<SettingsTab>("client");
