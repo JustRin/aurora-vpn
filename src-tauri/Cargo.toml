@@ -117,13 +117,25 @@ libc = "0.2"
 # and run in-process it shows the system password dialog in the app's own
 # name rather than as «osascript». Same versions as the tauri stack.
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
   "NSAppleScript",
   "NSAppleEventDescriptor",
+  "NSBundle",
   "NSDictionary",
+  "NSProcessInfo",
   "NSString",
   "NSValue",
+] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = [
+  "std",
+  "block2",
+  "UNNotification",
+  "UNNotificationContent",
+  "UNNotificationRequest",
+  "UNNotificationTrigger",
+  "UNUserNotificationCenter",
 ] }
 
 [target.'cfg(windows)'.dependencies]

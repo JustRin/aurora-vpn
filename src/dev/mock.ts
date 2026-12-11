@@ -92,6 +92,7 @@ const snapshot: Snapshot = {
     startMinimized: false,
     launchAtLogin: false,
     closeToTray: true,
+    notifications: true,
     theme: "dark",
     themeDark: true,
     themeBackground: "#0a0c12",

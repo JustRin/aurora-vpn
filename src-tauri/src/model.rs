@@ -570,6 +570,10 @@ impl ServerNode {
                     && !self.encryption.eq_ignore_ascii_case("none");
                 if has_enc {
                     o.insert("encryption".into(), json!(self.encryption));
+                    #[cfg(target_os = "android")]
+                    if self.security == Security::Reality && self.network == Network::Tcp {
+                        o.insert("allow_vless_encryption_fallback".into(), json!(true));
+                    }
                 }
                 // `flow` is only meaningful over TLS/REALITY or VLESS Encryption.
                 if self.security != Security::None || has_enc {

@@ -74,6 +74,7 @@ pub struct Settings {
     pub auto_connect: bool,
     pub start_minimized: bool,
     pub close_to_tray: bool,
+    pub notifications: bool,
 
     /// `system`, `ru` or `en`. The frontend resolves `system` from the browser
     /// locale; Rust resolves it via `sys-locale` for the tray menu.
@@ -157,6 +158,7 @@ impl Default for Settings {
             auto_connect: false,
             start_minimized: false,
             close_to_tray: true,
+            notifications: true,
 
             language: "system".into(),
 
@@ -219,6 +221,7 @@ impl Settings {
             auto_connect: _,
             start_minimized: _,
             close_to_tray: _,
+            notifications: _,
             language: _,
             theme: _,
             theme_dark: _,
@@ -376,6 +379,7 @@ mod tests {
             theme_background: "#ffffff".into(),
             language: "en".into(),
             close_to_tray: false,
+            notifications: false,
             auto_connect: true,
             start_minimized: true,
             sub_auto_update_min: 0,

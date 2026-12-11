@@ -172,6 +172,8 @@ export const ar: Record<keyof typeof ru, string> = {
   "set.closeToTray.mac": "إغلاق النافذة يصغّرها إلى شريط القوائم",
   "set.closeToTrayDesc":
     "عند الإيقاف، يُنهي زر الإغلاق التطبيق تمامًا ويقطع الاتصال.",
+  "set.notifications": "إشعارات macOS",
+  "set.notificationsDesc": "اعرض حالة VPN في مركز الإشعارات.",
   "set.resourcesSection": "استهلاك الموارد",
   "set.resourcesDesc":
     "تعمل الواجهة (WebView2) والنواة كعمليات منفصلة، لذا يوزّع «مدير المهام» التطبيق على عدة أسطر. هذا مجموع عائلة العمليات كاملة، والأرقام تطابق عمود الذاكرة في «مدير المهام».",

@@ -485,6 +485,8 @@ pub fn run() {
             };
 
             app.manage(state);
+            #[cfg(target_os = "macos")]
+            sys::notify::install(&handle);
             #[cfg(desktop)]
             build_tray(&handle, resolve_lang(&language))?;
             #[cfg(not(desktop))]

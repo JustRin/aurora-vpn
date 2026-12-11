@@ -107,7 +107,13 @@ pub async fn measure(
     let (leaf, _) = ctx.outbounds.leaf(tag).ok_or_else(|| other(format!("нет исходящего {tag}")))?;
     let target = Target::new(&url.host, url.port);
     let work = async {
-        let stream = leaf.dial(&target).await?;
+        let (stream, fallback) = match leaf.dial(&target).await {
+            Ok(stream) => (stream, None),
+            Err(error) => {
+                let Some(vless) = leaf.vless_fallback(&error) else { return Err(error) };
+                (vless.probe_classic(&target).await?, Some(vless))
+            }
+        };
         let mut stream: BoxStream = if url.https {
             let cfg = TlsConfig {
                 sni: url.host.clone(),
@@ -135,6 +141,9 @@ pub async fn measure(
         let status = request(&mut stream, &url, false).await?;
         if status >= 500 {
             return Err(other(format!("замер: HTTP {status}")));
+        }
+        if let Some(vless) = fallback {
+            vless.confirm_classic();
         }
         Ok(started.elapsed().as_millis().max(1) as u32)
     };

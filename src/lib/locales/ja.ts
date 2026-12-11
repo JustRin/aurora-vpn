@@ -171,6 +171,8 @@ export const ja: Record<keyof typeof ru, string> = {
   "set.closeToTray": "ウィンドウを閉じたらトレイへ最小化する",
   "set.closeToTray.mac": "ウィンドウを閉じたらメニューバーへ最小化する",
   "set.closeToTrayDesc": "オフのとき、閉じるボタンは完全に終了し接続も切れます。",
+  "set.notifications": "macOS の通知",
+  "set.notificationsDesc": "通知センターに VPN の状態を表示します。",
   "set.resourcesSection": "リソース使用量",
   "set.resourcesDesc":
     "インターフェース（WebView2）とコアは別々のプロセスとして動くため、タスク マネージャーではアプリが複数行に分かれて表示されます。ここに出るのはプロセス一式の合計で、タスク マネージャーのメモリ列と一致します。",

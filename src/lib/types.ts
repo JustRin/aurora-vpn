@@ -137,6 +137,7 @@ export interface Settings {
   startMinimized: boolean;
   launchAtLogin: boolean;
   closeToTray: boolean;
+  notifications: boolean;
   theme: ThemeChoice;
   /** Resolved palette details, mirrored so Rust can paint the window before the
    *  WebView loads. Written by the frontend whenever the theme changes. */

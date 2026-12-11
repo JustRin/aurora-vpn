@@ -574,6 +574,14 @@ export function Settings() {
                   checked={settings.closeToTray}
                   onChange={(closeToTray) => void save({ closeToTray })}
                 />
+                {IS_MAC && (
+                  <ToggleRow
+                    label={t("set.notifications")}
+                    desc={t("set.notificationsDesc")}
+                    checked={settings.notifications}
+                    onChange={(notifications) => void save({ notifications })}
+                  />
+                )}
               </>
             )}
           </div>

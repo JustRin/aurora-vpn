@@ -33,6 +33,9 @@ pub trait Outbound: Send + Sync {
     async fn dial_udp(&self, _target: &Target) -> io::Result<Box<dyn PacketConn>> {
         Err(other(format!("{}: UDP не поддержан", self.kind())))
     }
+    fn vless_fallback(&self, _error: &io::Error) -> Option<&vless::Vless> {
+        None
+    }
     /// У группы — текущий участник. У всех остальных `None`.
     fn member(&self) -> Option<String> {
         None

@@ -7,6 +7,7 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 
@@ -14,13 +15,13 @@ use async_trait::async_trait;
 use rand::Rng;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::vless_enc::VlessEncClient;
+use super::vless_enc::{FirstReplyClosed, VlessEncClient};
 use super::xudp::XudpConn;
 use super::Outbound;
 use crate::common::{invalid, parse_uuid, BoxStream, PacketConn, Target};
 use crate::config::OutboundOpts;
 use crate::tls::Tls13Stream;
-use crate::transport::{EarlyWrite, Upstream};
+use crate::transport::{EarlyWrite, Transport, Upstream};
 
 const CMD_TCP: u8 = 1;
 const CMD_MUX: u8 = 3;
@@ -31,6 +32,8 @@ pub struct Vless {
     uuid: [u8; 16],
     vision: bool,
     encryption: Option<Arc<VlessEncClient>>,
+    allow_fallback: bool,
+    use_classic: AtomicBool,
     upstream: Upstream,
 }
 
@@ -48,7 +51,20 @@ impl Vless {
         } else {
             Some(Arc::new(VlessEncClient::parse(enc_str)?))
         };
-        Ok(Self { tag: o.tag.clone(), uuid, vision, encryption, upstream: Upstream::from_opts(o)? })
+        let upstream = Upstream::from_opts(o)?;
+        let allow_fallback = o.allow_vless_encryption_fallback
+            && encryption.is_some()
+            && matches!(upstream.transport, Transport::Tcp)
+            && upstream.tls.as_ref().is_some_and(|tls| !tls.insecure && tls.reality.is_some());
+        Ok(Self {
+            tag: o.tag.clone(),
+            uuid,
+            vision,
+            encryption,
+            allow_fallback,
+            use_classic: AtomicBool::new(false),
+            upstream,
+        })
     }
 
     fn header(&self, cmd: u8, target: Option<&Target>) -> Vec<u8> {
@@ -70,9 +86,9 @@ impl Vless {
         out
     }
 
-    async fn open(&self, cmd: u8, target: Option<&Target>) -> io::Result<BoxStream> {
+    async fn open(&self, cmd: u8, target: Option<&Target>, encrypted: bool) -> io::Result<BoxStream> {
         let header = self.header(cmd, target);
-        if let Some(enc) = &self.encryption {
+        if let Some(enc) = self.encryption.as_ref().filter(|_| encrypted) {
             let base = self.upstream.open().await?;
             let enc_stream = enc.handshake(base).await?;
             if self.vision {
@@ -90,6 +106,20 @@ impl Vless {
             Ok(Box::new(VlessResponse::new(EarlyWrite::new(stream, header))))
         }
     }
+
+    pub(crate) async fn probe_classic(&self, target: &Target) -> io::Result<BoxStream> {
+        self.open(CMD_TCP, Some(target), false).await
+    }
+
+    pub(crate) fn confirm_classic(&self) {
+        if !self.use_classic.swap(true, Ordering::Relaxed) {
+            crate::info!(
+                "vless",
+                "{}: сервер отвечает через обычный VLESS поверх REALITY, использую его до переподключения",
+                self.tag
+            );
+        }
+    }
 }
 
 #[async_trait]
@@ -102,11 +132,16 @@ impl Outbound for Vless {
     }
 
     async fn dial(&self, target: &Target) -> io::Result<BoxStream> {
-        self.open(CMD_TCP, Some(target)).await
+        self.open(CMD_TCP, Some(target), !self.use_classic.load(Ordering::Relaxed)).await
     }
 
     async fn dial_udp(&self, _target: &Target) -> io::Result<Box<dyn PacketConn>> {
-        Ok(Box::new(XudpConn::new(self.open(CMD_MUX, None).await?)))
+        let stream = self.open(CMD_MUX, None, !self.use_classic.load(Ordering::Relaxed)).await?;
+        Ok(Box::new(XudpConn::new(stream)))
+    }
+
+    fn vless_fallback(&self, error: &io::Error) -> Option<&Self> {
+        (self.allow_fallback && error.get_ref().is_some_and(|cause| cause.is::<FirstReplyClosed>())).then_some(self)
     }
 }
 
@@ -825,6 +860,40 @@ mod tests {
         assert_eq!(h[at], CMD_TCP);
         assert_eq!(&h[at + 1..at + 3], &443u16.to_be_bytes());
         assert_eq!(h[at + 3], 1);
+    }
+
+    #[test]
+    fn classic_probe_requires_reality_and_the_first_encrypted_reply_to_close() {
+        use crate::config::{RealityOpts, TlsOpts};
+
+        let test_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let mut opts = OutboundOpts {
+            uuid: "b831381d-6324-4d53-ad4f-8cda48b30811".into(),
+            encryption: format!("mlkem768x25519plus.native.0rtt.{test_key}"),
+            allow_vless_encryption_fallback: true,
+            tls: Some(TlsOpts {
+                enabled: true,
+                reality: Some(RealityOpts {
+                    enabled: true,
+                    public_key: test_key.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let early_close = io::Error::new(io::ErrorKind::UnexpectedEof, FirstReplyClosed);
+        let generic_close = io::Error::from(io::ErrorKind::UnexpectedEof);
+        let vless = Vless::new(&opts).unwrap();
+        assert!(vless.vless_fallback(&early_close).is_some());
+        assert!(vless.vless_fallback(&generic_close).is_none());
+
+        opts.allow_vless_encryption_fallback = false;
+        assert!(Vless::new(&opts).unwrap().vless_fallback(&early_close).is_none());
+
+        opts.allow_vless_encryption_fallback = true;
+        opts.tls = None;
+        assert!(Vless::new(&opts).unwrap().vless_fallback(&early_close).is_none());
     }
 
     #[test]

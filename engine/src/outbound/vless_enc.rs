@@ -520,6 +520,17 @@ pub struct VlessEncClient {
     cache: RwLock<Option<TicketCache>>,
 }
 
+#[derive(Debug)]
+pub(super) struct FirstReplyClosed;
+
+impl std::fmt::Display for FirstReplyClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("vless-enc: сервер закрыл соединение до первого ответа")
+    }
+}
+
+impl std::error::Error for FirstReplyClosed {}
+
 impl VlessEncClient {
     /// Разобрать строку `encryption` из конфига/ссылки VLESS (совместимо с `infra/conf/vless.go`).
     pub fn parse(spec: &str) -> Result<Self, String> {
@@ -752,7 +763,13 @@ impl VlessEncClient {
 
         // Ответ сервера: encryptedPfsPublicKey (1088 + 32 + 16), открывается через MaxNonce.
         let mut srv_pfs = vec![0u8; MLKEM_CT_LEN + 32 + 16];
-        conn.read_exact(&mut srv_pfs).await?;
+        conn.read_exact(&mut srv_pfs).await.map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::new(io::ErrorKind::UnexpectedEof, FirstReplyClosed)
+            } else {
+                error
+            }
+        })?;
         let srv_pfs_plain_len = nfs_aead.open_in_place(Some(MAX_NONCE), &[], &mut srv_pfs)?;
         if srv_pfs_plain_len != MLKEM_CT_LEN + 32 {
             return Err(invalid("vless-enc: длина ответа PFS сервера"));

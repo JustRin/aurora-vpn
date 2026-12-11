@@ -110,6 +110,8 @@ pub struct OutboundOpts {
     pub flow: String,
     /// VLESS Encryption (`mlkem768x25519plus.<mode>.<rtt>....`).
     pub encryption: String,
+    /// Разрешить проверку обычного VLESS после обрыва VLESS Encryption поверх REALITY.
+    pub allow_vless_encryption_fallback: bool,
     pub security: String,
     pub alter_id: u32,
     pub packet_encoding: String,

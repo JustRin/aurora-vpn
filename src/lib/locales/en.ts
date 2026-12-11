@@ -174,6 +174,8 @@ export const en: Record<keyof typeof ru, string> = {
   "set.closeToTray.mac": "Closing the window minimizes to the menu bar",
   "set.closeToTrayDesc":
     "Off — the close button quits completely and drops the connection.",
+  "set.notifications": "macOS notifications",
+  "set.notificationsDesc": "Show VPN status in Notification Center.",
   "set.resourcesSection": "Resource usage",
   "set.resourcesDesc":
     "The interface (WebView2) and the core run as separate processes, so Task Manager scatters the app across several rows. This is the whole process family combined; the figures match Task Manager's memory column.",

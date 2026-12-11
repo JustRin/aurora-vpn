@@ -166,6 +166,8 @@ export const ko: Record<keyof typeof ru, string> = {
   "set.closeToTray": "창을 닫으면 트레이로 최소화",
   "set.closeToTray.mac": "창을 닫으면 메뉴 막대로 최소화",
   "set.closeToTrayDesc": "끄면 닫기 버튼이 앱을 완전히 종료하고 연결도 끊습니다.",
+  "set.notifications": "macOS 알림",
+  "set.notificationsDesc": "알림 센터에 VPN 상태를 표시합니다.",
   "set.resourcesSection": "자원 사용량",
   "set.resourcesDesc":
     "인터페이스(WebView2)와 코어는 별도 프로세스로 돌아가기 때문에, 작업 관리자에서는 앱이 여러 줄로 흩어져 보입니다. 여기 나오는 값은 프로세스 전체의 합이며, 작업 관리자의 메모리 열과 일치합니다.",

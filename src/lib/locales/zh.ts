@@ -164,6 +164,8 @@ export const zh: Record<keyof typeof ru, string> = {
   "set.closeToTray": "关闭窗口时最小化到托盘",
   "set.closeToTray.mac": "关闭窗口时最小化到菜单栏",
   "set.closeToTrayDesc": "关闭时，关闭按钮会完全退出应用并断开连接。",
+  "set.notifications": "macOS 通知",
+  "set.notificationsDesc": "在通知中心显示 VPN 状态。",
   "set.resourcesSection": "资源占用",
   "set.resourcesDesc":
     "界面（WebView2）与内核是各自独立的进程，所以任务管理器会把应用拆成好几行。这里是整个进程族的合计，数字与任务管理器的内存列一致。",

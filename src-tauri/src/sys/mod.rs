@@ -3,6 +3,8 @@
 
 pub mod autostart;
 pub mod elevate;
+#[cfg(target_os = "macos")]
+pub mod notify;
 pub mod procs;
 /// Reading the desktop is a desktop-only idea; a phone scans with its camera.
 #[cfg(desktop)]

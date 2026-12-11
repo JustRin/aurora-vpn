@@ -174,6 +174,8 @@ export const pt: Record<keyof typeof ru, string> = {
   "set.closeToTray.mac": "Fechar a janela minimiza para a barra de menus",
   "set.closeToTrayDesc":
     "Desligado — o botão de fechar encerra tudo e derruba a conexão.",
+  "set.notifications": "Notificações do macOS",
+  "set.notificationsDesc": "Exibir o estado da VPN na Central de Notificações.",
   "set.resourcesSection": "Uso de recursos",
   "set.resourcesDesc":
     "A interface (WebView2) e o núcleo rodam como processos separados, então o Gerenciador de Tarefas espalha o aplicativo por várias linhas. Este é o conjunto de processos somado; os números batem com a coluna de memória do Gerenciador de Tarefas.",

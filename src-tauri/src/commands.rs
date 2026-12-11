@@ -101,12 +101,24 @@ pub fn emit_status(app: &AppHandle) {
     let _ = app.emit(EVT_STATUS, status);
 }
 
-fn set_status(app: &AppHandle, mutate: impl FnOnce(&mut Status)) {
-    {
-        let state = app.state::<AppState>();
-        let mut status = state.status.write();
-        mutate(&mut status);
+fn update_status<T>(app: &AppHandle, mutate: impl FnOnce(&mut Status) -> T) -> T {
+    let state = app.state::<AppState>();
+    let mut status = state.status.write();
+    #[cfg(target_os = "macos")]
+    let previous = (status.state, status.link);
+    let result = mutate(&mut status);
+    #[cfg(target_os = "macos")]
+    let notice = crate::sys::notify::transition(previous, &status);
+    drop(status);
+    #[cfg(target_os = "macos")]
+    if let Some(notice) = notice {
+        crate::sys::notify::show(app, notice);
     }
+    result
+}
+
+fn set_status(app: &AppHandle, mutate: impl FnOnce(&mut Status)) {
+    update_status(app, mutate);
     emit_status(app);
 }
 
@@ -969,8 +981,7 @@ fn shutdown(app: &AppHandle, message: &str) {
         let _ = sysproxy::disable();
     }
 
-    {
-        let mut status = state.status.write();
+    update_status(app, |status| {
         status.state = if message.is_empty() {
             ConnState::Disconnected
         } else {
@@ -982,7 +993,7 @@ fn shutdown(app: &AppHandle, message: &str) {
         status.routed_id.clear();
         status.link = Link::Connecting;
         status.system_proxy = false;
-    }
+    });
     let _ = app.emit(EVT_TRAFFIC, Traffic::default());
     emit_status(app);
 }
@@ -1110,24 +1121,24 @@ fn note_link(app: &AppHandle, alive: bool, down: bool) {
         // Одна осечка — ещё не приговор, но и не подтверждение.
         return;
     };
-    let (previous, name) = {
-        let state = app.state::<AppState>();
-        let mut status = state.status.write();
+    let changed = update_status(app, |status| {
         if status.state != ConnState::Connected || status.link == next {
-            return;
+            return None;
         }
         let previous = std::mem::replace(&mut status.link, next);
-        let routed = status.routed_id.clone();
-        drop(status);
-        let name = state
-            .nodes
-            .read()
-            .iter()
-            .find(|n| n.id == routed)
-            .map(|n| n.name.clone())
-            .unwrap_or_default();
-        (previous, name)
+        Some((previous, status.routed_id.clone()))
+    });
+    let Some((previous, routed)) = changed else {
+        return;
     };
+    let name = app
+        .state::<AppState>()
+        .nodes
+        .read()
+        .iter()
+        .find(|n| n.id == routed)
+        .map(|n| n.name.clone())
+        .unwrap_or_default();
     emit_status(app);
     match next {
         Link::Down => log_line(
@@ -1416,12 +1427,16 @@ async fn connect_inner(app: AppHandle) -> Result<()> {
     };
 
     if node_count == 0 {
+        #[cfg(target_os = "macos")]
+        crate::sys::notify::show(&app, crate::sys::notify::Notice::NoServers);
         return Err(AppError::msg(
             "нет ни одного сервера — добавьте ссылку vless:// или подписку",
         ));
     }
     #[cfg(not(target_os = "android"))]
     if tunnel_mode == TunnelMode::Tun && !tun_allowed(&app.state::<AppState>()) {
+        #[cfg(target_os = "macos")]
+        crate::sys::notify::show(&app, crate::sys::notify::Notice::NeedsTunPermission);
         return Err(AppError::msg(
             "ELEVATION_REQUIRED",
         ));
@@ -1943,11 +1958,24 @@ pub async fn save_settings(app: AppHandle, settings: Settings) -> Result<()> {
         let current = state.settings.read();
         (current.tunnel_changed(&settings), current.balancer_changed(&settings))
     };
+    #[cfg(target_os = "macos")]
+    let enable_notifications;
     {
         let state = app.state::<AppState>();
-        *state.settings.write() = settings;
+        {
+            let mut current = state.settings.write();
+            #[cfg(target_os = "macos")]
+            {
+                enable_notifications = settings.notifications && !current.notifications;
+            }
+            *current = settings;
+        }
         state.save_settings()?;
         state.stats.set_retention_days(stats_retention);
+    }
+    #[cfg(target_os = "macos")]
+    if enable_notifications {
+        crate::sys::notify::request_permission(&app);
     }
     #[cfg(desktop)]
     if language_changed {
