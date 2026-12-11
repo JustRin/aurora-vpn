@@ -50,14 +50,39 @@ pub struct Addressing {
 
 const SCUTIL_DNS_KEY: &str = "State:/Network/Service/AuroraVPN/DNS";
 
+// Маршрут с нулевым адресом назначения на utun ломает поиск физического
+// маршрута у сокетов с IP_BOUND_IF / IPV6_BOUND_IF. Пропускаем нулевые /8.
+const AUTO_ROUTES_V4: &[&str] = &[
+    "1.0.0.0/8",
+    "2.0.0.0/7",
+    "4.0.0.0/6",
+    "8.0.0.0/5",
+    "16.0.0.0/4",
+    "32.0.0.0/3",
+    "64.0.0.0/2",
+    "128.0.0.0/1",
+];
+const AUTO_ROUTES_V6: &[&str] = &[
+    "100::/8", "200::/7", "400::/6", "800::/5", "1000::/4", "2000::/3", "4000::/2", "8000::/1",
+];
+
 pub struct Cleanup {
     iface: String,
-    routed_v4: bool,
-    routed_v6: bool,
+    tun_routes: Vec<(&'static str, &'static str)>,
     blocked_v6: bool,
     dns_set: bool,
     exclude_v4: Vec<String>,
     exclude_v6: Vec<String>,
+}
+
+impl Cleanup {
+    fn add_tun_routes(&mut self, family: &'static str, prefixes: &[&'static str]) -> Result<(), String> {
+        for &prefix in prefixes {
+            run("route", &["-n", "add", family, prefix, "-interface", &self.iface])?;
+            self.tun_routes.push((family, prefix));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Cleanup {
@@ -65,13 +90,8 @@ impl Drop for Cleanup {
         if self.dns_set {
             let _ = scutil_script(&format!("remove {SCUTIL_DNS_KEY}\nquit\n"));
         }
-        if self.routed_v4 {
-            let _ = run("route", &["-n", "delete", "-net", "0.0.0.0/1", "-interface", &self.iface]);
-            let _ = run("route", &["-n", "delete", "-net", "128.0.0.0/1", "-interface", &self.iface]);
-        }
-        if self.routed_v6 {
-            let _ = run("route", &["-n", "delete", "-inet6", "::/1", "-interface", &self.iface]);
-            let _ = run("route", &["-n", "delete", "-inet6", "8000::/1", "-interface", &self.iface]);
+        for &(family, prefix) in self.tun_routes.iter().rev() {
+            let _ = run("route", &["-n", "delete", family, prefix, "-interface", &self.iface]);
         }
         if self.blocked_v6 {
             let _ = run("route", &["-n", "delete", "-inet6", "2000::/3", "::1"]);
@@ -93,8 +113,7 @@ pub fn configure(
 ) -> Result<Cleanup, String> {
     let mut cleanup = Cleanup {
         iface: iface.to_string(),
-        routed_v4: false,
-        routed_v6: false,
+        tun_routes: Vec::new(),
         blocked_v6: false,
         dns_set: false,
         exclude_v4: Vec::new(),
@@ -116,18 +135,10 @@ pub fn configure(
 
     if a.auto_route {
         if a.v4.is_some() {
-            let _ = run("route", &["-n", "delete", "-net", "0.0.0.0/1"]);
-            let _ = run("route", &["-n", "delete", "-net", "128.0.0.0/1"]);
-            run("route", &["-n", "add", "-net", "0.0.0.0/1", "-interface", iface])?;
-            run("route", &["-n", "add", "-net", "128.0.0.0/1", "-interface", iface])?;
-            cleanup.routed_v4 = true;
+            cleanup.add_tun_routes("-net", AUTO_ROUTES_V4)?;
         }
         if a.v6.is_some() {
-            let _ = run("route", &["-n", "delete", "-inet6", "::/1"]);
-            let _ = run("route", &["-n", "delete", "-inet6", "8000::/1"]);
-            run("route", &["-n", "add", "-inet6", "::/1", "-interface", iface])?;
-            run("route", &["-n", "add", "-inet6", "8000::/1", "-interface", iface])?;
-            cleanup.routed_v6 = true;
+            cleanup.add_tun_routes("-inet6", AUTO_ROUTES_V6)?;
         } else if a.strict_route {
             let _ = run("route", &["-n", "delete", "-inet6", "2000::/3"]);
             if run("route", &["-n", "add", "-inet6", "2000::/3", "::1", "-reject"]).is_ok() {
@@ -221,4 +232,32 @@ fn is_link_only_cidr(cidr: &str) -> bool {
         return v6.is_multicast() || (v6.segments()[0] & 0xffc0) == 0xfe80;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[test]
+    fn auto_routes_cover_the_address_space_after_the_reserved_zero_block() {
+        fn assert_coverage(routes: &[&str], max: u128) {
+            let mut next = Some((max >> 8) + 1);
+            for cidr in routes {
+                let (address, prefix_len) = cidr.split_once('/').unwrap();
+                let first = match address.parse::<IpAddr>().unwrap() {
+                    IpAddr::V4(ip) => u128::from(u32::from(ip)),
+                    IpAddr::V6(ip) => u128::from(ip),
+                };
+                assert_eq!(Some(first), next, "{cidr}");
+                let host_mask = max >> prefix_len.parse::<u32>().unwrap();
+                assert_eq!(first & host_mask, 0, "{cidr}");
+                next = (first | host_mask).checked_add(1).filter(|end| *end <= max);
+            }
+            assert_eq!(next, None);
+        }
+
+        assert_coverage(AUTO_ROUTES_V4, u128::from(u32::MAX));
+        assert_coverage(AUTO_ROUTES_V6, u128::MAX);
+    }
 }
