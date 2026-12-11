@@ -634,9 +634,9 @@ impl Dns {
         let server = match self.rules.evaluate(meta).await {
             DnsAction::Reject => return empty_reply(query, question_end, 3),
             DnsAction::Server(tag) => tag,
-            DnsAction::Final => self.final_server.clone(),
+            DnsAction::Final => &self.final_server,
         };
-        let Some(server) = self.servers.get(&server).cloned() else {
+        let Some(server) = self.servers.get(server) else {
             return empty_reply(query, question_end, 2);
         };
 
@@ -648,7 +648,7 @@ impl Dns {
             return empty_reply(query, question_end, 0);
         }
 
-        match self.exchange_cached(&server, query, &name, qtype).await {
+        match self.exchange_cached(server, query, &name, qtype).await {
             Ok(reply) => reply,
             Err(e) => {
                 crate::debug!("dns", "{name}: {} — {e}", server.tag);

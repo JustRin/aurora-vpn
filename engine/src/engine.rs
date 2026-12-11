@@ -167,7 +167,7 @@ impl Context {
                             }
                         }
                         Action::Resolve => self.resolve_step(&mut meta).await,
-                        Action::Route(tag) => break (tag, format!("rule#{next}")),
+                        Action::Route(tag) => break (tag.as_str(), format!("rule#{next}")),
                         Action::Reject => {
                             crate::debug!("router", "{}: отклонено правилом", show(&meta));
                             return;
@@ -181,7 +181,7 @@ impl Context {
             }
         };
 
-        let Some((leaf, chains)) = self.outbounds.leaf(&tag) else {
+        let Some((leaf, chains)) = self.outbounds.leaf(tag) else {
             crate::warn!("router", "исходящего {tag} нет в конфиге");
             return;
         };
@@ -335,14 +335,14 @@ impl Context {
                     match action {
                         Action::Sniff => {} // уже подсмотрели
                         Action::Resolve => self.resolve_step(meta).await,
-                        Action::Route(tag) => break (tag, format!("rule#{next}")),
+                        Action::Route(tag) => break (tag.as_str(), format!("rule#{next}")),
                         Action::Reject => return UdpOpen::Reject,
                         Action::HijackDns => return UdpOpen::Dns,
                     }
                 }
             }
         };
-        let Some((leaf, chains)) = self.outbounds.leaf(&tag) else {
+        let Some((leaf, chains)) = self.outbounds.leaf(tag) else {
             return UdpOpen::Reject;
         };
         let Some(target) = self.dial_target(meta) else {

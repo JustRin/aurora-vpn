@@ -271,7 +271,7 @@ impl Matcher {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Sniff,
     Resolve,
@@ -281,9 +281,9 @@ pub enum Action {
 }
 
 /// Что делать с соединением: шаг выполняет движок, потом разбор идёт дальше.
-pub enum Decision {
-    Step(Action, usize),
-    Final(String),
+pub enum Decision<'a> {
+    Step(&'a Action, usize),
+    Final(&'a str),
 }
 
 struct Rule {
@@ -332,19 +332,19 @@ impl Router {
     }
 
     /// Первое совпавшее правило начиная с `from`.
-    pub async fn next(&self, meta: &mut Meta, from: usize) -> Decision {
+    pub async fn next(&self, meta: &mut Meta, from: usize) -> Decision<'_> {
         let mode = self.mode.read().clone();
         for (i, rule) in self.rules.iter().enumerate().skip(from) {
             if rule.matcher.matches(meta, &mode).await {
-                return Decision::Step(rule.action.clone(), i + 1);
+                return Decision::Step(&rule.action, i + 1);
             }
         }
-        Decision::Final(self.final_outbound.clone())
+        Decision::Final(&self.final_outbound)
     }
 }
 
-pub enum DnsAction {
-    Server(String),
+pub enum DnsAction<'a> {
+    Server(&'a str),
     Reject,
     Final,
 }
@@ -373,11 +373,11 @@ impl DnsRules {
         Self { rules, mode }
     }
 
-    pub async fn evaluate(&self, meta: &mut Meta) -> DnsAction {
+    pub async fn evaluate(&self, meta: &mut Meta) -> DnsAction<'_> {
         let mode = self.mode.read().clone();
         for rule in &self.rules {
             if rule.matcher.matches(meta, &mode).await {
-                return if rule.reject { DnsAction::Reject } else { DnsAction::Server(rule.server.clone()) };
+                return if rule.reject { DnsAction::Reject } else { DnsAction::Server(&rule.server) };
             }
         }
         DnsAction::Final
@@ -411,12 +411,12 @@ mod tests {
         Meta { network: "tcp", destination: Some(Target::new(ip, 443)), ..Default::default() }
     }
 
-    async fn route(r: &Router, mut meta: Meta) -> String {
+    async fn route(r: &Router, mut meta: Meta) -> &str {
         let mut from = 0;
         loop {
             match r.next(&mut meta, from).await {
                 Decision::Step(Action::Route(tag), _) => return tag,
-                Decision::Step(Action::Reject, _) => return "REJECT".to_string(),
+                Decision::Step(Action::Reject, _) => return "REJECT",
                 Decision::Step(_, next) => from = next,
                 Decision::Final(tag) => return tag,
             }

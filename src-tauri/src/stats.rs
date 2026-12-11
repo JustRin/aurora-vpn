@@ -647,64 +647,28 @@ impl StatsRecorder {
     /// закреплённая точка на графике).
     pub fn query(&self, q: &StatsQuery) -> StatsReport {
         let now = now_ms();
-        let (
-            dir,
-            retention_days,
-            live_1s,
-            session_buckets,
-            pending_bucket,
-            active_session,
-        ) = {
+        let (dir, retention_days, active_session, session, session_buckets, pending_bucket) = {
             let g = self.inner.lock();
-            let pending = g.pending_bucket_snapshot();
             let active = g.active.as_ref().map(|a| a.to_record(true));
-            (
-                g.dir.clone(),
-                g.retention_days,
-                g.live_1s.clone(),
-                g.session_buckets.clone(),
-                pending,
-                active,
-            )
+            let (session, buckets, pending) = if q.range == StatsRange::Session {
+                (g.session_snapshot(now, active.as_ref().map(|s| s.started_ms)), Vec::new(), None)
+            } else {
+                (None, g.session_buckets.clone(), g.pending_bucket_snapshot())
+            };
+            (g.dir.clone(), g.retention_days, active, session, buckets, pending)
         };
 
         let storage = compute_storage_info(&dir, retention_days);
         let mut sessions = load_sessions(&dir);
-        if let Some(act) = active_session.clone() {
+        if let Some(act) = active_session {
             sessions.push(act);
         }
         sessions.sort_by(|a, b| b.started_ms.cmp(&a.started_ms));
 
         let (from_ms, to_ms, buckets) = match q.range {
             StatsRange::Session => {
-                // Если в памяти есть активная или только что завершившаяся сессия — берём её.
-                let has_mem = !live_1s.is_empty() || !session_buckets.is_empty() || pending_bucket.is_some();
-                if has_mem {
-                    let start = active_session
-                        .as_ref()
-                        .map(|s| s.started_ms)
-                        .or_else(|| session_buckets.first().map(|b| b.ts))
-                        .or_else(|| live_1s.front().map(|b| b.ts))
-                        .or_else(|| pending_bucket.as_ref().map(|b| b.ts))
-                        .unwrap_or(now);
-                    let end = pending_bucket
-                        .as_ref()
-                        .map(|b| b.ts + i64::from(b.dur) * 1000)
-                        .or_else(|| live_1s.back().map(|b| b.ts + i64::from(b.dur) * 1000))
-                        .or_else(|| session_buckets.last().map(|b| b.ts + i64::from(b.dur) * 1000))
-                        .unwrap_or(now);
-                    // Для коротких сессий (≤ 10 мин) отдаём посекундные данные, для длинных — 10-сек + живой хвост.
-                    let span_s = ((end - start).max(0) / 1000) as usize;
-                    let list = if span_s <= LIVE_1S_CAPACITY && !live_1s.is_empty() {
-                        live_1s.into_iter().collect::<Vec<_>>()
-                    } else {
-                        let mut v = session_buckets;
-                        if let Some(p) = pending_bucket {
-                            v.push(p);
-                        }
-                        v
-                    };
-                    (start, end, list)
+                if let Some(session) = session {
+                    session
                 } else if let Some(last) = sessions.first() {
                     // Только что открыли приложение без подключения: покажем последнюю сессию с диска.
                     let list = load_buckets_range(&dir, last.started_ms, last.ended_ms + 10_000);
@@ -756,6 +720,34 @@ impl StatsRecorder {
 }
 
 impl Inner {
+    /// Снимок активной или только что завершившейся сессии из памяти.
+    fn session_snapshot(&self, now: i64, started_ms: Option<i64>) -> Option<(i64, i64, Vec<SampleBucket>)> {
+        let pending = self.pending_bucket.as_ref();
+        if self.live_1s.is_empty() && self.session_buckets.is_empty() && pending.is_none() {
+            return None;
+        }
+        let start = started_ms
+            .or_else(|| self.session_buckets.first().map(|b| b.ts))
+            .or_else(|| self.live_1s.front().map(|b| b.ts))
+            .or_else(|| pending.map(|b| b.ts))
+            .unwrap_or(now);
+        let end = pending
+            .map(|b| b.ts + i64::from(b.dur) * 1000)
+            .or_else(|| self.live_1s.back().map(|b| b.ts + i64::from(b.dur) * 1000))
+            .or_else(|| self.session_buckets.last().map(|b| b.ts + i64::from(b.dur) * 1000))
+            .unwrap_or(now);
+        // Для сессий до 10 минут доступны посекундные данные, для длинных — 10-секундные срезы.
+        let span_s = ((end - start).max(0) / 1000) as usize;
+        let buckets = if span_s <= LIVE_1S_CAPACITY && !self.live_1s.is_empty() {
+            self.live_1s.iter().cloned().collect()
+        } else {
+            let mut buckets = self.session_buckets.clone();
+            buckets.extend(self.pending_bucket_snapshot());
+            buckets
+        };
+        Some((start, end, buckets))
+    }
+
     fn pending_bucket_snapshot(&self) -> Option<SampleBucket> {
         let mut b = self.pending_bucket.clone()?;
         b.apps = finalize_apps(&self.pending_apps);

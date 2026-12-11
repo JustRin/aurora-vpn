@@ -890,8 +890,8 @@ fn q_uncompress(bytes: &[u8]) -> Option<Vec<u8>> {
 /// string in `last_config`, whose `config` is the `.conf` text itself.
 fn amnezia_profile_conf(profile: &Value) -> Result<(String, String)> {
     let title = profile["description"].as_str().unwrap_or("").trim().to_string();
-    let containers = profile["containers"].as_array().cloned().unwrap_or_default();
-    for container in &containers {
+    let containers = profile["containers"].as_array().map(Vec::as_slice).unwrap_or_default();
+    for container in containers {
         for key in ["awg", "wireguard"] {
             let Some(last) = container[key]["last_config"].as_str() else {
                 continue;
