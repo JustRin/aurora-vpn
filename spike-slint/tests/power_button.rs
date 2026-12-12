@@ -71,21 +71,38 @@ fn power_button_reflects_server_verification() {
     data.set_hero(Hero::Connected);
     frame(0);
     let transition = frame(200);
-    let on = frame(300);
+    let shield = frame(300);
     let center = || (68..112).flat_map(|y| (68..112).map(move |x| y * 180 + x));
-    let changed = center()
-        .filter(|&i| on[i].g.abs_diff(off[i].g) > 80)
-        .count();
-    assert!(changed > 200, "значок питания должен смениться щитом");
-    assert!(transition != on && transition != waiting);
-    for _ in 0..20 {
-        frame(100);
+    // У выключателя меняется цвет, но силуэт должен вернуться к исходному.
+    let shape_diff = |pixels: &[Rgb8Pixel]| {
+        center()
+            .filter(|&i| (pixels[i].g > 120) != (off[i].g > 120))
+            .count()
+    };
+    assert!(shape_diff(&shield) > 200, "после проверки появляется щит");
+    assert!(transition != shield && transition != waiting);
+    assert!(
+        shape_diff(&frame(900)) > 200,
+        "щит должен успеть задержаться"
+    );
+    frame(150);
+    let fading = frame(130);
+    let on = frame(180);
+    assert!(
+        shape_diff(&on) < 70,
+        "щит должен уступить место выключателю"
+    );
+    assert!(fading != shield && fading != on);
+    assert!(on != off, "подсветка остаётся включённой");
+    for _ in 0..89 {
+        let next = frame(100);
+        assert!(shape_diff(&next) < 70, "пульсация не должна возвращать щит");
     }
     let dim = frame(100);
     assert!(on != dim, "подсветка обода должна меняться");
     assert!(
         center().all(|i| on[i].g.abs_diff(dim[i].g) < 20),
-        "щит должен оставаться стабильным"
+        "значок питания должен оставаться стабильным"
     );
 
     data.set_hero(Hero::Reconnecting);
@@ -93,6 +110,12 @@ fn power_button_reflects_server_verification() {
     assert!(
         frame(300) != frame(40),
         "при смене сервера дуга снова движется"
+    );
+    data.set_hero(Hero::Connected);
+    frame(0);
+    assert!(
+        shape_diff(&frame(500)) > 200,
+        "новое подключение подтверждается снова"
     );
     data.set_hero(Hero::Down);
     frame(0);

@@ -68,6 +68,19 @@ export component PowerButton inherits Rectangle {
     animate reveal { duration: root.online ? 420ms : 180ms; easing: ease-in-out; }
     animate tint { duration: 220ms; easing: ease-out; }
 
+    // Щит подтверждает переход в «Подключено» один раз. При повторном
+    // открытии «Обзора» уже работающий туннель сразу показывает выключатель.
+    property <bool> confirming;
+    changed online => { root.confirming = root.online; }
+    Timer {
+        running: root.confirming;
+        interval: 1500ms;
+        triggered => { root.confirming = false; }
+    }
+    property <float> shield: root.confirming ? 1 : 0;
+    animate shield { duration: root.confirming ? 420ms : 240ms; easing: ease-in-out; }
+    property <color> ink: root.online && Theme.dark ? Theme.ok.mix(Theme.text, 0.68) : root.tint;
+
     // Быстрый ход только во время проверки. После ответа свет медленно
     // меняет интенсивность, в остальных состояниях таймер остановлен.
     property <int> frame;
@@ -130,24 +143,23 @@ export component PowerButton inherits Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             commands: Icons.power;
-            tint: root.tint;
+            tint: root.ink;
             stroke-width: 2.7px;
             stroke-line-cap: round;
-            opacity: max(0, 1 - 2 * root.reveal);
+            opacity: max(0, 1 - 2 * root.shield);
         }
 
-        if root.reveal > 0: Rectangle {
-            width: 40px + 10px * root.reveal;
+        if root.shield > 0: Rectangle {
+            width: 40px + 10px * root.shield;
             height: self.width;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            opacity: clamp(3 * root.reveal - 0.9, 0, 1);
-            property <color> ink: Theme.dark ? Theme.ok.mix(Theme.text, 0.68) : Theme.ok;
+            opacity: clamp(3 * root.shield - 0.9, 0, 1);
             NavIcon {
                 width: 100%;
                 height: 100%;
                 commands: Icons.shield;
-                tint: parent.ink;
+                tint: root.ink;
                 fill: Theme.ok.transparentize(0.87);
                 stroke-width: 2.4px;
                 stroke-line-join: round;
@@ -158,7 +170,7 @@ export component PowerButton inherits Rectangle {
                 height: 100%;
                 viewbox-width: 24;
                 viewbox-height: 24;
-                stroke: Theme.dark ? Theme.text.mix(Theme.ok, 0.84) : parent.ink;
+                stroke: Theme.dark ? Theme.text.mix(Theme.ok, 0.84) : root.ink;
                 stroke-width: 2.8px;
                 stroke-line-cap: round;
                 stroke-line-join: round;
