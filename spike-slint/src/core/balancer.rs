@@ -215,6 +215,11 @@ impl Brain {
                 self.routed = old.routed.clone();
             }
         }
+        // Замеры полезны для выбора, но работоспособность нового туннеля
+        // подтверждает только новая проверка. Иначе ждём остаток PROBE_EVERY.
+        if let Some(health) = self.health.get_mut(&self.routed) {
+            health.probed_at = None;
+        }
         self
     }
 
@@ -611,10 +616,16 @@ impl Brain {
     }
 
     fn watched_due(&self, now: Instant) -> Vec<String> {
-        self.watched()
+        let mut due: Vec<_> = self.watched()
             .into_iter()
             .filter(|tag| self.probe_wait(tag, now).is_zero())
-            .collect()
+            .collect();
+        // На резерве не задерживать подтверждение связи до таймаута
+        // основного сервера. Его очередь настанет сразу следующим шагом.
+        if due.len() > 1 && self.health.get(&self.routed).and_then(|h| h.probed_at).is_none() {
+            due.truncate(1);
+        }
+        due
     }
 
     /// Сколько ждать до следующей проверки узла.
@@ -988,6 +999,29 @@ mod tests {
         let other = brain(Balancer::Failover, "B", &["A", "B"]).inherit(&old);
         assert_eq!(other.routed(), "B");
         assert_eq!(other.primary_deaths, 0);
+    }
+
+    #[test]
+    fn reconnect_checks_the_routed_node_even_after_a_recent_success() {
+        let clock = Clock::new();
+        let mut old = brain(Balancer::Manual, "A", &[]);
+        old.report("A", Some(42), clock.at(0));
+        let mut new = brain(Balancer::Manual, "A", &[]).inherit(&old);
+        assert_eq!(new.next(clock.at(1)), probe(&["A"]));
+        new.report_batch(&[ok("A", 44)], clock.at(1));
+        assert_eq!(new.next(clock.at(1)), Step::Idle(PROBE_EVERY));
+    }
+
+    #[test]
+    fn reconnect_on_a_backup_does_not_wait_for_the_primary() {
+        let clock = Clock::new();
+        let mut old = brain(Balancer::Failover, "A", &["A", "B"]);
+        old.commit("B");
+        old.report("B", Some(40), clock.at(0));
+        let mut new = brain(Balancer::Failover, "A", &["A", "B"]).inherit(&old);
+        assert_eq!(new.next(clock.at(1)), probe(&["B"]));
+        new.report_batch(&[ok("B", 41)], clock.at(1));
+        assert_eq!(new.next(clock.at(1)), probe(&["A"]));
     }
 
     #[test]

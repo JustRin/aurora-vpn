@@ -51,7 +51,11 @@ static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 pub fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
+        // Трафик обрабатывает свой рантайм Aura. Подпискам и командам
+        // интерфейса не нужен ещё один пул на все логические процессоры.
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 4);
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
             .enable_all()
             .build()
             .expect("не удалось запустить рантайм tokio")

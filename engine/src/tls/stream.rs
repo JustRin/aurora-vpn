@@ -26,9 +26,6 @@ const REC_CCS: u8 = 20;
 const REC_ALERT: u8 = 21;
 const MAX_PLAIN: usize = 16 * 1024;
 const MAX_RECORD: usize = MAX_PLAIN + 2048;
-/// Буфер чтения на несколько записей: реже системные вызовы и `copy_within`.
-/// В прямом режиме Vision освобождается целиком (`set_direct_read`).
-const RBUF: usize = 64 * 1024;
 const MAX_WRITE_BATCH: usize = MAX_PLAIN * 4;
 
 /// SHA-256 от "HelloRetryRequest": признак HRR в поле random у ServerHello.
@@ -673,10 +670,7 @@ async fn handshake_inner(mut io: BoxStream, cfg: &TlsConfig) -> io::Result<Tls13
     io.write_all(&out).await?;
     io.flush().await?;
 
-    let mut rbuf = vec![0u8; RBUF];
-    if carry.len() > rbuf.len() {
-        return Err(invalid("tls: слишком много данных после рукопожатия"));
-    }
+    let mut rbuf = vec![0u8; crate::common::INITIAL_READ.max(carry.len())];
     rbuf[..carry.len()].copy_from_slice(&carry);
 
     Ok(Tls13Stream {
@@ -866,14 +860,8 @@ impl AsyncRead for Tls13Stream {
             if this.eof {
                 return Poll::Ready(Ok(()));
             }
-            // Сдвигаем хвост в начало: открытый текст уже отдан целиком.
-            if this.rpos > 0 {
-                this.rbuf.copy_within(this.rpos..this.rend, 0);
-                this.rend -= this.rpos;
-                this.rpos = 0;
-            }
-            let rend = this.rend;
-            let mut read = ReadBuf::new(&mut this.rbuf[rend..]);
+            let space = crate::common::record_space(&mut this.rbuf, &mut this.rpos, &mut this.rend)?;
+            let mut read = ReadBuf::new(space);
             ready!(Pin::new(&mut this.io).poll_read(cx, &mut read))?;
             let n = read.filled().len();
             if n == 0 {

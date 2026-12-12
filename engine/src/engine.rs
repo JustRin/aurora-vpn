@@ -21,8 +21,9 @@ use crate::tracker::{ConnGuard, Counted, Tracker};
 /// значит заставлять ждать пользователя.
 const SNIFF_BYTES: usize = 4096;
 const SNIFF_TIMEOUT: Duration = Duration::from_millis(100);
-/// Буфер перекачки на направление (как 32 КБ у sing-box: ровно две записи TLS 1.3).
-const RELAY_BUF: usize = 32 * 1024;
+/// Одна полная запись TLS на направление. Оба буфера живут до закрытия TCP,
+/// в том числе у сотен простаивающих соединений браузера.
+const RELAY_BUF: usize = 16 * 1024;
 const FIRST_DATA_BYTES: usize = 4096;
 const FIRST_DATA_WAIT: Duration = Duration::from_millis(20);
 
@@ -41,11 +42,8 @@ pub fn try_global() -> Option<Arc<Context>> {
     GLOBAL.read().clone()
 }
 
-/// Строит контекст. Предупреждения о заглушках идут отдельным списком: `check` их
-/// показывает, но конфиг из-за них не отвергает.
-pub fn build(cfg: &Config) -> Result<(Arc<Context>, Vec<(String, String)>), String> {
-    let (outbounds, skipped) = Outbounds::build(&cfg.outbounds, &cfg.endpoints);
-
+/// Добавить к проверенным исходящим DNS и правила маршрутизации.
+pub fn build(cfg: &Config, outbounds: Outbounds) -> Result<Arc<Context>, String> {
     let default_mode = &cfg.experimental.clash_api.default_mode;
     let mode = Arc::new(RwLock::new(if default_mode.is_empty() { "Rule".to_string() } else { default_mode.clone() }));
 
@@ -61,10 +59,7 @@ pub fn build(cfg: &Config) -> Result<(Arc<Context>, Vec<(String, String)>), Stri
     };
     let dns = Arc::new(Dns::new(&cfg.dns, &resolver, dns_rules)?);
 
-    Ok((
-        Arc::new(Context { outbounds, router, dns, tracker: Arc::new(Tracker::default()), mode }),
-        skipped,
-    ))
+    Ok(Arc::new(Context { outbounds, router, dns, tracker: Arc::new(Tracker::default()), mode }))
 }
 
 pub fn install(ctx: Arc<Context>) {

@@ -159,7 +159,7 @@ impl Outbound for Shadowsocks {
             wbuf: Vec::new(),
             wpos: 0,
             opener: None,
-            rbuf: vec![0u8; 64 * 1024],
+            rbuf: vec![0u8; crate::common::INITIAL_READ],
             rpos: 0,
             rend: 0,
             need_payload: None,
@@ -284,13 +284,8 @@ impl AsyncRead for SsStream {
                 continue;
             }
 
-            if this.rpos > 0 {
-                this.rbuf.copy_within(this.rpos..this.rend, 0);
-                this.rend -= this.rpos;
-                this.rpos = 0;
-            }
-            let rend = this.rend;
-            let mut read = ReadBuf::new(&mut this.rbuf[rend..]);
+            let space = crate::common::record_space(&mut this.rbuf, &mut this.rpos, &mut this.rend)?;
+            let mut read = ReadBuf::new(space);
             ready!(Pin::new(&mut this.io).poll_read(cx, &mut read))?;
             let n = read.filled().len();
             if n == 0 {

@@ -23,7 +23,7 @@ mod imp {
 
     use fnv::FnvHashMap;
     use parking_lot::Mutex;
-    use windows_sys::Win32::Foundation::{CloseHandle, NO_ERROR};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDPROW_OWNER_PID,
         MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS, UDP_TABLE_OWNER_PID,
@@ -77,23 +77,35 @@ mod imp {
         u16::from_be(raw as u16)
     }
 
-    fn query<F>(buffer: &mut Vec<u8>, call: F) -> bool
+    const INITIAL_TABLE: usize = 16 * 1024;
+    // Даже для IPv6 это почти 300 тысяч записей. Таблица общая и остаётся
+    // в памяти между подключениями, поэтому не доверяем произвольному размеру.
+    const MAX_TABLE: usize = 16 * 1024 * 1024;
+
+    fn query<F>(buffer: &mut Vec<u8>, mut call: F) -> Option<&[u8]>
     where
-        F: Fn(*mut core::ffi::c_void, *mut u32) -> u32,
+        F: FnMut(*mut core::ffi::c_void, &mut u32) -> u32,
     {
+        let mut needed = buffer.len().max(INITIAL_TABLE);
         for _ in 0..3 {
-            let mut size = buffer.capacity().max(16 * 1024) as u32;
-            buffer.clear();
-            buffer.reserve(size as usize);
-            let rc = call(buffer.as_mut_ptr() as *mut _, &mut size);
-            if rc == NO_ERROR {
-                unsafe { buffer.set_len(size as usize) };
-                return true;
+            if needed > buffer.len() {
+                buffer.try_reserve_exact(needed - buffer.len()).ok()?;
+                buffer.resize(needed, 0);
             }
-            // Таблица подросла: просим с запасом и пробуем снова.
-            buffer.reserve(size as usize + 4096);
+            let mut size = buffer.len() as u32;
+            let rc = call(buffer.as_mut_ptr().cast(), &mut size);
+            if rc == NO_ERROR {
+                return buffer.get(..size as usize);
+            }
+            // Например, при отказе в доступе размер остаётся прежним. Запас
+            // при каждой такой ошибке удваивал буфер снова и снова.
+            let required = size as usize;
+            if rc != ERROR_INSUFFICIENT_BUFFER || required <= buffer.len() || required > MAX_TABLE {
+                return None;
+            }
+            needed = (required + 4096).min(MAX_TABLE);
         }
-        false
+        None
     }
 
     fn refresh_one(table: &mut Table, buffer: &mut Vec<u8>, udp: bool, v6: bool) {
@@ -101,10 +113,10 @@ mod imp {
         table.by_addr.clear();
         let family = if v6 { AF_INET6 } else { AF_INET };
         if !udp {
-            let ok = query(buffer, |p, s| unsafe {
+            let result = query(buffer, |p, s| unsafe {
                 GetExtendedTcpTable(p, s, 0, u32::from(family), TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
             });
-            if ok && buffer.len() >= 4 {
+            if let Some(buffer) = result.filter(|b| b.len() >= 4) {
                 let count = u32::from_ne_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
                 if !v6 {
                     let raw = buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID;
@@ -133,10 +145,10 @@ mod imp {
                 }
             }
         } else {
-            let ok = query(buffer, |p, s| unsafe {
+            let result = query(buffer, |p, s| unsafe {
                 GetExtendedUdpTable(p, s, 0, u32::from(family), UDP_TABLE_OWNER_PID, 0)
             });
-            if ok && buffer.len() >= 4 {
+            if let Some(buffer) = result.filter(|b| b.len() >= 4) {
                 let count = u32::from_ne_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
                 if !v6 {
                     let raw = buffer.as_ptr() as *const MIB_UDPTABLE_OWNER_PID;
@@ -166,6 +178,42 @@ mod imp {
             }
         }
         table.taken = Some(started);
+    }
+
+    #[test]
+    fn table_errors_do_not_grow_the_shared_buffer() {
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+        let mut buf = Vec::new();
+        let mut calls = 0;
+        for _ in 0..100 {
+            assert!(query(&mut buf, |_, _| { calls += 1; ERROR_ACCESS_DENIED }).is_none());
+            assert!(query(&mut buf, |_, _| ERROR_INSUFFICIENT_BUFFER).is_none());
+            assert!(query(&mut buf, |_, size| { *size = u32::MAX; ERROR_INSUFFICIENT_BUFFER }).is_none());
+            assert!(query(&mut buf, |_, size| { *size += 1; NO_ERROR }).is_none());
+        }
+        assert_eq!(calls, 100);
+        assert_eq!(buf.capacity(), INITIAL_TABLE);
+    }
+
+    #[test]
+    fn growing_table_retries_then_reuses_storage_and_limits_the_result() {
+        let mut buf = Vec::new();
+        let mut calls = 0;
+        let result = query(&mut buf, |_, size| {
+            calls += 1;
+            if *size < 24_000 {
+                *size = 24_000;
+                ERROR_INSUFFICIENT_BUFFER
+            } else {
+                *size = 24_000;
+                NO_ERROR
+            }
+        });
+        assert_eq!(result.unwrap().len(), 24_000);
+        assert_eq!(calls, 2);
+        let cap = buf.capacity();
+        assert_eq!(query(&mut buf, |_, size| { *size = 4; NO_ERROR }).unwrap().len(), 4);
+        assert_eq!(buf.capacity(), cap);
     }
 
     fn find_in(table: &Table, ip: IpAddr, port: u16, udp: bool) -> Option<u32> {

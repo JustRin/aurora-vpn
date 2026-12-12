@@ -188,7 +188,8 @@ mod tests {
                     .unwrap();
             }
         });
-        let (ctx, _) = crate::engine::build(&crate::config::Config::default()).unwrap();
+        let (outbounds, _) = crate::outbound::Outbounds::build(&[], &[]);
+        let ctx = crate::engine::build(&crate::config::Config::default(), outbounds).unwrap();
 
         assert!(delay(&ctx, "direct", &url, 1000).await.is_err());
         assert!(measure(&ctx, "direct", &url, 1000, false).await.is_ok());

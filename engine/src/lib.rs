@@ -74,17 +74,45 @@ pub struct Engine {
     tun: Option<inbound::tun::TunHandle>,
 }
 
+/// Проверенные исходящие и остальные параметры одного запуска. Пока приложение
+/// выбирает движок, не открываем порты, не поднимаем TUN и не читаем геобазы.
+pub struct Prepared {
+    cfg: config::Config,
+    outbounds: outbound::Outbounds,
+    skipped: Vec<(String, String)>,
+    exempt: Vec<String>,
+}
+
+impl Prepared {
+    pub fn skipped(&self) -> &[(String, String)] {
+        &self.skipped
+    }
+
+    fn new(mut cfg: config::Config) -> Self {
+        let exempt = cfg.direct_process_paths();
+        let (outbounds, skipped) = outbound::Outbounds::build(&cfg.outbounds, &cfg.endpoints);
+        // Параметры каждого сервера уже перенесены в его обработчик.
+        cfg.outbounds = Vec::new();
+        cfg.endpoints = Vec::new();
+        Self { cfg, outbounds, skipped, exempt }
+    }
+}
+
+pub fn prepare(path: &Path) -> Result<Prepared, String> {
+    config::load(path).map(Prepared::new)
+}
+
 /// Проверить конфиг без запуска. `Ok` несёт узлы, ставшие заглушками: документ из-за
 /// них не отвергается, но знать о них стоит.
 pub fn check(path: &Path) -> Result<Vec<(String, String)>, String> {
-    let cfg = config::load(path)?;
-    engine::build(&cfg).map(|(_, skipped)| skipped)
+    let Prepared { cfg, outbounds, skipped, .. } = prepare(path)?;
+    engine::build(&cfg, outbounds)?;
+    Ok(skipped)
 }
 
 /// Проверить совместимость исходящих без загрузки DNS и наборов правил.
 pub fn check_outbounds(path: &Path) -> Result<Vec<(String, String)>, String> {
-    let cfg = config::load(path)?;
-    Ok(outbound::Outbounds::build(&cfg.outbounds, &cfg.endpoints).1)
+    Ok(prepare(path)?.skipped)
 }
 
 /// Паника в разборе чужих байтов остаётся внутри задачи соединения — но в журнал
@@ -101,21 +129,35 @@ fn log_panics() {
 }
 
 pub fn start(options: Options) -> Result<Engine, String> {
+    start_with(options, None)
+}
+
+/// Запустить именно те исходящие, по которым приложение проверило совместимость.
+/// Файл конфигурации повторно не читается.
+pub fn start_prepared(options: Options, prepared: Prepared) -> Result<Engine, String> {
+    start_with(options, Some(prepared))
+}
+
+fn start_with(options: Options, prepared: Option<Prepared>) -> Result<Engine, String> {
     if ACTIVE.swap(true, Ordering::AcqRel) {
         return Err("ядро уже запущено".to_string());
     }
-    let result = start_inner(options);
+    let result = start_inner(options, prepared);
     if result.is_err() {
         cleanup();
     }
     result
 }
 
-fn start_inner(options: Options) -> Result<Engine, String> {
+fn start_inner(options: Options, prepared: Option<Prepared>) -> Result<Engine, String> {
     log::set_sink(options.log.clone());
     log_panics();
 
-    let cfg = config::load(&options.config)?;
+    let prepared = match prepared {
+        Some(prepared) => prepared,
+        None => prepare(&options.config)?,
+    };
+    let cfg = &prepared.cfg;
     if !cfg.log.level.is_empty() {
         log::set_level(&cfg.log.level);
     }
@@ -136,7 +178,7 @@ fn start_inner(options: Options) -> Result<Engine, String> {
     let tun_fd = options.tun_fd;
     let booted = std::thread::scope(|scope| {
         scope
-            .spawn(|| runtime.block_on(boot(cfg, wintun, tun_fd)))
+            .spawn(|| runtime.block_on(boot(prepared, wintun, tun_fd)))
             .join()
             .unwrap_or_else(|_| Err("паника при запуске ядра".to_string()))
     });
@@ -153,11 +195,12 @@ fn start_inner(options: Options) -> Result<Engine, String> {
 }
 
 async fn boot(
-    cfg: config::Config,
+    prepared: Prepared,
     wintun: Option<PathBuf>,
     tun_fd: Option<i32>,
 ) -> Result<Option<inbound::tun::TunHandle>, String> {
-    let (ctx, skipped) = engine::build(&cfg)?;
+    let Prepared { cfg, outbounds, skipped, exempt } = prepared;
+    let ctx = engine::build(&cfg, outbounds)?;
     for (tag, reason) in &skipped {
         warn!("outbound", "{tag}: {reason}");
     }
@@ -179,7 +222,6 @@ async fn boot(
                     .map_err(|e| format!("{} :{}: {e}", inbound.kind, inbound.listen_port))?;
             }
             "tun" => {
-                let exempt = cfg.direct_process_paths();
                 let handle = inbound::tun::start(
                     inbound,
                     ctx.clone(),
@@ -323,7 +365,12 @@ mod tests {
         let host = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
         host.block_on(async {
             let options = Options { config: cfg.clone(), wintun: None, tun_fd: None, log: Some(log_sink(|_, _| {})) };
-            start(options).expect("запуск").stop();
+            let prepared = prepare(&cfg).unwrap();
+            assert!(prepared.skipped().is_empty());
+            std::fs::remove_file(&cfg).unwrap();
+            let engine = start_prepared(options, prepared).expect("запуск без повторного чтения файла");
+            std::net::TcpStream::connect("127.0.0.1:39193").expect("Clash API слушает");
+            engine.stop();
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

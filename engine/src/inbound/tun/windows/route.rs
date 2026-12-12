@@ -11,7 +11,7 @@ use std::process::Command;
 use windows_sys::Win32::Foundation::{ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceIndexToLuid, CreateIpForwardEntry2, FreeMibTable, GetIfEntry2, GetIpForwardTable2,
-    GetIpInterfaceEntry, GetUnicastIpAddressTable, InitializeIpForwardEntry, InitializeIpInterfaceEntry,
+    GetIpInterfaceEntry, GetUnicastIpAddressTable, InitializeIpForwardEntry, InitializeIpInterfaceEntry, SetIpInterfaceEntry,
     IF_TYPE_PROP_VIRTUAL, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
     MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
 };
@@ -176,6 +176,38 @@ fn add_v6_route(luid: NET_LUID_LH, ip: Ipv6Addr, prefix: u8) -> Result<(), Strin
     }
 }
 
+fn apply_link_settings(row: &mut MIB_IPINTERFACE_ROW, mtu: u32) {
+    row.NlMtu = mtu;
+    // Метрика ниже физической: Windows сортирует системный DNS по метрике интерфейса.
+    row.UseAutomaticMetric = false;
+    row.Metric = 1;
+    // Требование SetIpInterfaceEntry даже для строки, прочитанной через Get.
+    if row.Family == AF_INET {
+        row.SitePrefixLength = 0;
+    }
+}
+
+/// Одна запись через IP Helper вместо двух запусков netsh на семейство.
+/// Сохраняем остальные параметры именно этого адаптера, включая флаги IPv6.
+fn configure_link(index: u32, family: u16, mtu: u32) -> Result<(), String> {
+    unsafe {
+        let mut row: MIB_IPINTERFACE_ROW = std::mem::zeroed();
+        InitializeIpInterfaceEntry(&mut row);
+        row.Family = family;
+        row.InterfaceIndex = index;
+        if GetIpInterfaceEntry(&mut row) == NO_ERROR {
+            apply_link_settings(&mut row, mtu);
+            if SetIpInterfaceEntry(&mut row) == NO_ERROR {
+                return Ok(());
+            }
+        }
+    }
+    let proto = if family == AF_INET { "ipv4" } else { "ipv6" };
+    netsh(format!("interface {proto} set subinterface {index} mtu={mtu} store=active"))?;
+    netsh(format!("interface {proto} set interface {index} metric=1"))?;
+    Ok(())
+}
+
 pub fn configure(index: u32, a: &Addressing) -> Result<(), String> {
     let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
     let rc = unsafe { ConvertInterfaceIndexToLuid(index, &mut luid) };
@@ -185,9 +217,7 @@ pub fn configure(index: u32, a: &Addressing) -> Result<(), String> {
 
     if let Some((ip, bits)) = a.v4 {
         netsh(format!("interface ipv4 set address name={index} static {ip} {}", v4_mask(bits)))?;
-        netsh(format!("interface ipv4 set subinterface {index} mtu={} store=active", a.mtu))?;
-        // Метрика ниже физической: Windows сортирует системный DNS по метрике интерфейса.
-        netsh(format!("interface ipv4 set interface {index} metric=1"))?;
+        configure_link(index, AF_INET, a.mtu)?;
         netsh(format!("interface ipv4 set dnsservers {index} static {} register=none validate=no", a.dns_v4))?;
         if a.auto_route {
             let mut excludes: Vec<(u32, u8)> = ALWAYS_EXCLUDE_V4.to_vec();
@@ -203,8 +233,7 @@ pub fn configure(index: u32, a: &Addressing) -> Result<(), String> {
     }
     if let Some((ip, bits)) = a.v6 {
         netsh(format!("interface ipv6 add address {index} {ip}/{bits} store=active"))?;
-        netsh(format!("interface ipv6 set subinterface {index} mtu={} store=active", a.mtu))?;
-        netsh(format!("interface ipv6 set interface {index} metric=1"))?;
+        configure_link(index, AF_INET6, a.mtu)?;
         if let Some(dns) = a.dns_v6 {
             netsh(format!("interface ipv6 set dnsservers {index} static {dns} register=none validate=no"))?;
         }
@@ -378,6 +407,25 @@ pub fn default_v6(exclude: u32) -> Option<PhysicalRoute> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_settings_preserve_unrelated_interface_fields() {
+        for family in [AF_INET, AF_INET6] {
+            let mut row = MIB_IPINTERFACE_ROW::default();
+            row.Family = family;
+            row.InterfaceIndex = 42;
+            row.UseAutomaticMetric = true;
+            row.SitePrefixLength = 64;
+            row.DisableDefaultRoutes = true;
+            apply_link_settings(&mut row, 1450);
+            assert_eq!(row.InterfaceIndex, 42);
+            assert_eq!(row.NlMtu, 1450);
+            assert_eq!(row.Metric, 1);
+            assert!(!row.UseAutomaticMetric);
+            assert!(row.DisableDefaultRoutes);
+            assert_eq!(row.SitePrefixLength, if family == AF_INET { 0 } else { 64 });
+        }
+    }
 
     #[test]
     fn masks() {

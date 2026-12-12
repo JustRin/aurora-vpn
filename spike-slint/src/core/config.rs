@@ -284,7 +284,80 @@ pub fn build(input: &BuildInput) -> Result<BuiltConfig> {
     build_for(input, false)
 }
 
+struct Layout<'a> {
+    built: BuiltConfig,
+    nodes: Vec<&'a ServerNode>,
+    groups: Vec<Value>,
+}
+
+impl Layout<'_> {
+    fn servers<'a>(&'a self, input: &'a BuildInput, aura_native: bool) -> impl Iterator<Item = Value> + 'a {
+        self.nodes.iter().zip(&self.built.tags).filter_map(move |(node, (_, tag))| {
+            if node.is_endpoint() {
+                return None;
+            }
+            Some(match input.xray_ports.get(&node.id) {
+                Some(port) if !aura_native => json!({
+                    "type": "socks",
+                    "tag": tag,
+                    "server": "127.0.0.1",
+                    "server_port": port,
+                    "version": "5"
+                }),
+                _ => node.to_outbound_for(tag, TAG_DNS_DIRECT, aura_native),
+            })
+        })
+    }
+}
+
 pub fn build_for(input: &BuildInput, aura_native: bool) -> Result<BuiltConfig> {
+    let layout = layout(input, aura_native)?;
+    let mut outbounds = Vec::with_capacity(layout.nodes.len() + layout.groups.len());
+    outbounds.extend(layout.servers(input, aura_native));
+    outbounds.extend(layout.groups);
+    let mut built = layout.built;
+    built.json["outbounds"] = Value::Array(outbounds);
+    Ok(built)
+}
+
+/// Встроенному ядру не нужно редактировать документ после сборки. Пишем
+/// сервер за сервером: у большой подписки деревья JSON дороже самих узлов.
+pub fn write_aura(input: &BuildInput, path: &Path) -> Result<(Vec<(String, String)>, Vec<String>)> {
+    use serde::ser::SerializeSeq;
+    use serde::{Serialize, Serializer};
+    use std::io::{BufWriter, Write};
+
+    #[derive(Serialize)]
+    struct Document<'a> {
+        #[serde(flatten)]
+        base: &'a Value,
+        outbounds: Outbounds<'a>,
+    }
+    struct Outbounds<'a>(&'a Layout<'a>, &'a BuildInput<'a>);
+    impl Serialize for Outbounds<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut seq = serializer.serialize_seq(None)?;
+            for server in self.0.servers(self.1, true) {
+                seq.serialize_element(&server)?;
+            }
+            for group in &self.0.groups {
+                seq.serialize_element(group)?;
+            }
+            seq.end()
+        }
+    }
+
+    let layout = layout(input, true)?;
+    let doc = Document { base: &layout.built.json, outbounds: Outbounds(&layout, input) };
+    let mut writer = BufWriter::new(std::fs::File::create(path)?);
+    serde_json::to_writer(&mut writer, &doc)?;
+    writer.flush()?;
+    Ok((layout.built.tags, layout.built.candidates))
+}
+
+/// Общая часть документа и список узлов в порядке их тегов. Сами исходящие
+/// добавляются при записи на диск либо при сборке полного JSON для просмотра.
+fn layout<'a>(input: &BuildInput<'a>, aura_native: bool) -> Result<Layout<'a>> {
     let BuildInput {
         nodes,
         active_id,
@@ -396,7 +469,7 @@ pub fn build_for(input: &BuildInput, aura_native: bool) -> Result<BuiltConfig> {
 
     let mut outbounds: Vec<Value> = Vec::new();
     let mut endpoints: Vec<Value> = Vec::new();
-    let mut tags: Vec<(String, String)> = Vec::new();
+    let mut tags = Vec::with_capacity(nodes.len());
 
     for (index, node) in nodes.iter().enumerate() {
         let tag = sanitize_tag(&node.name, index);
@@ -405,18 +478,6 @@ pub fn build_for(input: &BuildInput, aura_native: bool) -> Result<BuiltConfig> {
         // selector, the Clash API and the latency probes cannot tell.
         if node.is_endpoint() {
             endpoints.push(node.to_endpoint(&tag, TAG_DNS_DIRECT, None));
-        } else {
-            let outbound = match xray_ports.get(&node.id) {
-                Some(port) if !aura_native => json!({
-                    "type": "socks",
-                    "tag": tag,
-                    "server": "127.0.0.1",
-                    "server_port": port,
-                    "version": "5"
-                }),
-                _ => node.to_outbound_for(&tag, TAG_DNS_DIRECT, aura_native),
-            };
-            outbounds.push(outbound);
         }
         tags.push((node.id.clone(), tag));
     }
@@ -866,7 +927,6 @@ pub fn build_for(input: &BuildInput, aura_native: bool) -> Result<BuiltConfig> {
     // целиком, чтобы на старте не удваивать конфиг из тысяч исходящих.
     config["dns"] = Value::Object(dns);
     config["inbounds"] = Value::Array(inbounds);
-    config["outbounds"] = Value::Array(outbounds);
     config["route"] = Value::Object(route);
 
     // Omitted rather than left empty: an installation without WireGuard should
@@ -875,7 +935,11 @@ pub fn build_for(input: &BuildInput, aura_native: bool) -> Result<BuiltConfig> {
         config["endpoints"] = Value::Array(endpoints);
     }
 
-    Ok(BuiltConfig { json: config, tags, candidates: auto_members })
+    Ok(Layout {
+        built: BuiltConfig { json: config, tags, candidates: auto_members },
+        nodes,
+        groups: outbounds,
+    })
 }
 
 #[cfg(test)]
@@ -1025,6 +1089,37 @@ mod tests {
         })
         .unwrap()
         .json
+    }
+
+    #[test]
+    fn streamed_aura_document_matches_preview_including_groups_and_endpoints() {
+        let nodes = vec![node("Первый", "a"), warp_node("WARP", "w"), node("Второй", "b")];
+        let path = std::env::temp_dir().join(format!("aurora-stream-{}.json", uuid::Uuid::new_v4()));
+        for chain in [None, Some(warp_node("Слой", "layer"))] {
+            let input = BuildInput {
+                nodes: &nodes,
+                active_id: "b",
+                settings: &Settings::default(),
+                split: &SplitConfig::default(),
+                clash_secret: "test",
+                cache_path: Path::new("cache.db"),
+                xray_ports: &HashMap::new(),
+                xray_exe: None,
+                rule_sets: &all_sets(),
+                rule_set_dir: Path::new("rules"),
+                warp_chain: chain.as_ref(),
+            };
+            let preview = build_for(&input, true).unwrap();
+            let (tags, candidates) = write_aura(&input, &path).unwrap();
+            let actual: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(actual, preview.json);
+            assert_eq!(tags, preview.tags);
+            assert_eq!(candidates, preview.candidates);
+            let prepared = aura_engine::prepare(&path).unwrap();
+            let expected = if chain.is_some() { TAG_WARP } else { "1-WARP" };
+            assert!(prepared.skipped().iter().any(|(tag, _)| tag == expected));
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -1718,16 +1718,8 @@ pub fn after_start(ui: &AppWindow, handle: &AppHandle) {
     app::runtime().spawn(api::keep_free_fresh(handle.clone()));
 
     if settings.auto_connect {
-        let handle = handle.clone();
-        // Небольшая пауза: пусть окно успеет отрисоваться, прежде чем ядро
-        // займёт процессор поднятием туннеля.
-        let timer = slint::Timer::default();
-        timer.start(
-            slint::TimerMode::SingleShot,
-            std::time::Duration::from_millis(400),
-            move || run(&handle, |h| async move { api::connect(h).await }),
-        );
-        keep(timer);
+        // run отправляет команду в фоновый пул, окно уже показано.
+        run(handle, api::connect);
     }
 
     // Проверка обновлений: первый заход через несколько секунд, дальше по кругу.

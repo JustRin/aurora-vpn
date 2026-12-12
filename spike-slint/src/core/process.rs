@@ -256,11 +256,18 @@ impl CoreSupervisor {
     where
         F: Fn(LogLine) + Send + Sync + 'static,
     {
+        self.start_prepared(config, None, on_log)
+    }
+
+    pub fn start_prepared<F>(&mut self, config: &Path, prepared: Option<aura_engine::Prepared>, on_log: F) -> Result<u32>
+    where
+        F: Fn(LogLine) + Send + Sync + 'static,
+    {
         if self.is_running() {
             return Err(AppError::msg("ядро уже запущено"));
         }
         if self.engine == Engine::Aura {
-            return self.start_embedded(config, on_log);
+            return self.start_embedded(config, prepared, on_log);
         }
         self.check_config(config)?;
 
@@ -318,7 +325,7 @@ impl CoreSupervisor {
 
     /// Движок в этом процессе. Номер процесса возвращается свой: запись в `core.pid`
     /// при следующем запуске сотрёт `forget_dead_pid` — файл у процесса не тот.
-    fn start_embedded<F>(&mut self, config: &Path, on_log: F) -> Result<u32>
+    fn start_embedded<F>(&mut self, config: &Path, prepared: Option<aura_engine::Prepared>, on_log: F) -> Result<u32>
     where
         F: Fn(LogLine) + Send + Sync + 'static,
     {
@@ -331,12 +338,16 @@ impl CoreSupervisor {
             let entry = logs.lock().push(level.to_string(), text.to_string());
             on_log(entry);
         });
-        let engine = aura_engine::start(aura_engine::Options {
+        let options = aura_engine::Options {
             config: config.to_path_buf(),
             wintun: self.wintun.clone(),
             tun_fd: None,
             log: Some(sink),
-        })
+        };
+        let engine = match prepared {
+            Some(ready) => aura_engine::start_prepared(options, ready),
+            None => aura_engine::start(options),
+        }
         .map_err(|e| AppError::msg(format!("aura-engine: {e}")))?;
         self.embedded = Some(engine);
         Ok(std::process::id())

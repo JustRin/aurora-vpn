@@ -152,19 +152,26 @@ async fn await_control_plane(app: &AppHandle, api: &ClashApi) -> std::result::Re
 /// sing-box with the layer dropped — classic VLESS is what that server speaks.
 /// The demotion is keyed to the exact `encryption` value that failed, so a
 /// refreshed link with a new value goes back to Xray and is probed again.
-fn effective_nodes(state: &AppState, ids: &[String]) -> Vec<ServerNode> {
-    let overrides = state.engine_overrides.read();
-    let nodes = state.nodes.read();
-    let count = if ids.is_empty() { nodes.len() } else { ids.len().min(nodes.len()) };
-    let mut selected = Vec::with_capacity(count);
-    for node in nodes.iter().filter(|n| ids.is_empty() || ids.contains(&n.id)) {
-        let mut node = node.clone();
-        if overrides.get(&node.id) == Some(&node.encryption) {
-            node.encryption = "none".into();
-        }
-        selected.push(node);
+fn effective_nodes(state: &AppState, ids: &[String]) -> Arc<Vec<ServerNode>> {
+    // В обычном сеансе подходит тот же неизменяемый снимок, что уже есть
+    // у интерфейса. Копия нужна только для выборки или реальной правки.
+    let mut nodes = state.nodes.read().clone();
+    if !ids.is_empty() {
+        let wanted: HashSet<_> = ids.iter().collect();
+        let mut selected = Vec::with_capacity(wanted.len().min(nodes.len()));
+        selected.extend(nodes.iter().filter(|n| wanted.contains(&n.id)).cloned());
+        nodes = Arc::new(selected);
     }
-    selected
+    let overrides = state.engine_overrides.read();
+    if !overrides.is_empty() {
+        for i in 0..nodes.len() {
+            let node = &nodes[i];
+            if overrides.get(&node.id) == Some(&node.encryption) {
+                Arc::make_mut(&mut nodes)[i].encryption = "none".into();
+            }
+        }
+    }
+    nodes
 }
 
 /// Whether the core is the sing-box-lx build, the one that reads AmneziaWG.
@@ -187,20 +194,22 @@ const AWG_CORE_MISSING: &str = "AmneziaWG на Android пока не подде�
 /// Upstream sing-box — and Android's libbox — refuses AmneziaWG fields along
 /// with the whole document, so on such a core those nodes stay out and every
 /// other server still connects. Only a list of nothing else is an error.
-fn nodes_for_core(state: &AppState, ids: &[String]) -> Result<Vec<ServerNode>> {
+fn nodes_for_core(state: &AppState, ids: &[String]) -> Result<Arc<Vec<ServerNode>>> {
     let mut nodes = effective_nodes(state, ids);
     {
         let rejected = state.xray_rejected.read();
-        nodes.retain(|n| !rejected.contains(&n.id));
+        if !rejected.is_empty() {
+            Arc::make_mut(&mut nodes).retain(|n| !rejected.contains(&n.id));
+        }
     }
     if nodes.iter().any(ServerNode::needs_awg_core) && !core_runs_awg(state) {
-        nodes.retain(|n| !n.needs_awg_core());
+        Arc::make_mut(&mut nodes).retain(|n| !n.needs_awg_core());
         if nodes.is_empty() {
             return Err(AppError::msg(AWG_CORE_MISSING));
         }
     }
     if nodes.iter().any(ServerNode::needs_aura) && !core_runs_aura(state) {
-        nodes.retain(|n| !n.needs_aura());
+        Arc::make_mut(&mut nodes).retain(|n| !n.needs_aura());
         if nodes.is_empty() {
             return Err(AppError::msg(VEIL_NEEDS_AURA));
         }
@@ -320,7 +329,7 @@ fn start_xray_if_needed(app: &AppHandle) -> Result<HashMap<String, u16>> {
                 message.rsplit(" > ").next().unwrap_or(&message)
             ),
         );
-        nodes.retain(|n| n.id != id);
+        Arc::make_mut(&mut nodes).retain(|n| n.id != id);
         state.xray_rejected.write().insert(id);
     };
 
@@ -347,7 +356,7 @@ fn start_xray_if_needed(app: &AppHandle) -> Result<HashMap<String, u16>> {
 fn cached_rule_sets(dir: &std::path::Path, split: &SplitConfig) -> HashSet<String> {
     required_rule_sets(split)
         .into_iter()
-        .filter(|spec| ruleset::path_for(dir, &spec.tag).is_file())
+        .filter(|spec| ruleset::cached(&ruleset::path_for(dir, &spec.tag)))
         .map(|spec| spec.tag)
         .collect()
 }
@@ -400,25 +409,31 @@ fn build_and_write(
     let warp_chain = warp_chain_node(state);
 
     let aura_native = core_runs_aura(state);
-    let built = config::build_for(
-        &BuildInput {
-            nodes: &nodes,
-            active_id: &active_id,
-            settings: &settings,
-            split: &split,
-            clash_secret: &state.secret,
-            cache_path: &state.paths.cache_file,
-            xray_ports,
-            xray_exe: xray_exe.as_deref(),
-            rule_sets,
-            rule_set_dir: &state.paths.rule_set_dir,
-            warp_chain: warp_chain.as_ref(),
-            #[cfg(target_os = "android")]
-            log_file: &state.paths.log_file,
-        },
-        aura_native,
-    )?;
+    let input = BuildInput {
+        nodes: &nodes,
+        active_id: &active_id,
+        settings: &settings,
+        split: &split,
+        clash_secret: &state.secret,
+        cache_path: &state.paths.cache_file,
+        xray_ports,
+        xray_exe: xray_exe.as_deref(),
+        rule_sets,
+        rule_set_dir: &state.paths.rule_set_dir,
+        warp_chain: warp_chain.as_ref(),
+        #[cfg(target_os = "android")]
+        log_file: &state.paths.log_file,
+    };
+    std::fs::create_dir_all(&state.paths.work_dir)?;
+    if aura_native {
+        let (tags, candidates) = config::write_aura(&input, &state.paths.config_file)?;
+        *state.tags.write() = tags.into_iter().collect();
+        *state.candidates.write() = candidates;
+        *state.probe.write() = None;
+        return Ok(());
+    }
 
+    let built = config::build(&input)?;
     drop(nodes);
 
     // Замерочный вход — только у sing-box: Aura мерит тёплым соединением сама.
@@ -437,7 +452,6 @@ fn build_and_write(
     *state.candidates.write() = built.candidates;
     *state.probe.write() = access;
 
-    std::fs::create_dir_all(&state.paths.work_dir)?;
     crate::store::write_json(&state.paths.config_file, &json)
 }
 
@@ -784,6 +798,11 @@ fn shutdown(app: &AppHandle, message: &str) {
     let _ = std::fs::remove_file(&state.paths.pid_file);
     *state.clash.write() = None;
     *state.balancer.lock() = None;
+    *state.tags.write() = HashMap::new();
+    *state.candidates.write() = Vec::new();
+    *state.probe.write() = None;
+    *state.xray_ports.write() = HashMap::new();
+    *state.xray_rejected.write() = HashSet::new();
     *state.traffic.write() = Traffic::default();
 
     // Only touch the system proxy if this app is the one that switched it on —
@@ -927,7 +946,7 @@ fn note_link(app: &AppHandle, alive: bool, down: bool) {
         // Одна осечка — ещё не приговор, но и не подтверждение.
         return;
     };
-    let (previous, name) = {
+    let (previous, name, since_ms) = {
         let state = app.state();
         let mut status = state.status.write();
         if status.state != ConnState::Connected || status.link == next {
@@ -935,6 +954,7 @@ fn note_link(app: &AppHandle, alive: bool, down: bool) {
         }
         let previous = std::mem::replace(&mut status.link, next);
         let routed = status.routed_id.clone();
+        let since_ms = status.since_ms;
         drop(status);
         let name = state
             .nodes
@@ -943,7 +963,7 @@ fn note_link(app: &AppHandle, alive: bool, down: bool) {
             .find(|n| n.id == routed)
             .map(|n| n.name.clone())
             .unwrap_or_default();
-        (previous, name)
+        (previous, name, since_ms)
     };
     emit_status(app);
     match next {
@@ -954,6 +974,12 @@ fn note_link(app: &AppHandle, alive: bool, down: bool) {
         ),
         Link::Up if previous == Link::Down => {
             log_line(app, "info", format!("сервер «{name}» снова отвечает"));
+        }
+        Link::Up if previous == Link::Connecting => {
+            if let Some(since) = since_ms {
+                let elapsed = (now_ms() - since).max(0);
+                log_line(app, "info", format!("связь подтверждена через {elapsed} мс после запуска туннеля"));
+            }
         }
         _ => {}
     }
@@ -1069,13 +1095,11 @@ async fn apply_switch(app: &AppHandle, api: &ClashApi, session: u64, from: &str,
 
 /// Поводырь балансировщика: спрашивает автомат, что делать, и делает — меряет
 /// узлы через панель ядра, переключает селектор, пишет в журнал. Живёт, пока
-/// жив сеанс; без автомата (ручной выбор) просто ждёт — стратегию могут
-/// включить на ходу.
+/// жив сеанс. Вручную проверяет только выбранный сервер.
 fn spawn_balancer(app: AppHandle, session: u64) {
     tokio::spawn(async move {
-        // Секунда ядру на собственный стартовый обход; дольше ждать незачем —
-        // экран показывает «Подключение…», пока сторож не проверит сервер.
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Панель уже ответила и селектор настроен. Первую проверку можно
+        // начать сразу, не дожидаясь обхода остальных серверов.
         loop {
             let (api, still_ours) = {
                 let state = app.state();
@@ -1207,7 +1231,7 @@ pub async fn connect(app: AppHandle) -> Result<()> {
 /// не по силам, это подключение идёт на sing-box; настройка не меняется.
 /// Решает сам движок: его проверка называет узлы, ставшие заглушками.
 #[cfg(not(target_os = "android"))]
-fn fall_back_from_aura(app: &AppHandle) -> bool {
+fn fall_back_from_aura(app: &AppHandle, skipped: &[(String, String)]) -> bool {
     use crate::core::process::Engine;
     let state = app.state();
     if state.core.lock().engine() != Engine::Aura {
@@ -1218,9 +1242,6 @@ fn fall_back_from_aura(app: &AppHandle) -> bool {
     if state.nodes.read().iter().any(|n| n.id == active && n.needs_aura()) {
         return false;
     }
-    let Ok(skipped) = aura_engine::check(&state.paths.config_file) else {
-        return false;
-    };
     let active_tag = state.tags.read().get(&active).cloned();
     let Some((tag, reason)) = skipped
         .iter()
@@ -1252,6 +1273,7 @@ fn choose_core_engine(app: &AppHandle) {
 }
 
 async fn connect_inner(app: AppHandle) -> Result<()> {
+    let started = Instant::now();
     let (tunnel_mode, mixed_port, clash_port, node_count) = {
         let state = app.state();
         let settings = state.settings.read();
@@ -1347,6 +1369,7 @@ async fn connect_inner(app: AppHandle) -> Result<()> {
         let dir = state.paths.rule_set_dir.clone();
         (split, dir)
     };
+    let geo_started = Instant::now();
     let sets = ruleset::ensure(&required_rule_sets(&split), &rule_dir).await;
     for failure in &sets.failures {
         let _ = app.emit(Event::Log(LogLine {
@@ -1358,6 +1381,7 @@ async fn connect_inner(app: AppHandle) -> Result<()> {
     warn_about_awg_core(&app);
 
     // ---- generate + validate + spawn -------------------------------------
+    let core_started = Instant::now();
     let start_result: Result<u32> = (|| {
         // A still-running core keeps routing with the rules of its old config
         // while the new engines come up; an Xray node added since then would
@@ -1372,23 +1396,31 @@ async fn connect_inner(app: AppHandle) -> Result<()> {
         let xray_ports = start_xray_if_needed(&app)?;
 
         let state = app.state();
-        build_and_write(&state, &xray_ports, &sets.available)?;
-        // Узел, который Aura пока не везёт: документ пересобирается под
-        // sing-box (у него свой набор узлов — без Veil, а для Xray-узлов
-        // поднимается сайдкар).
-        #[cfg(not(target_os = "android"))]
-        if fall_back_from_aura(&app) {
-            let xray_ports = start_xray_if_needed(&app)?;
-            build_and_write(&state, &xray_ports, &sets.available)?;
-        }
-
+        build_and_write(state, &xray_ports, &sets.available)?;
         let config_path = state.paths.config_file.clone();
+        // У Aura проверка совместимости одновременно готовит исходящие к
+        // запуску. DNS и файлы правил загружает только запускаемое ядро.
+        let prepared = if core_runs_aura(state) {
+            let ready = aura_engine::prepare(&config_path)
+                .map_err(|e| AppError::msg(format!("aura-engine: {e}")))?;
+            if fall_back_from_aura(&app, ready.skipped()) {
+                drop(ready);
+                let xray_ports = start_xray_if_needed(&app)?;
+                build_and_write(state, &xray_ports, &sets.available)?;
+                None
+            } else {
+                Some(ready)
+            }
+        } else {
+            None
+        };
+
         let pid_path = state.paths.pid_file.clone();
         let log_app = app.clone();
 
         let mut core = state.core.lock();
         core.stop();
-        let pid = core.start(&config_path, move |line: LogLine| {
+        let pid = core.start_prepared(&config_path, prepared, move |line: LogLine| {
             let _ = log_app.emit(Event::Log(line));
         })?;
         let _ = std::fs::write(&pid_path, pid.to_string());
@@ -1401,6 +1433,7 @@ async fn connect_inner(app: AppHandle) -> Result<()> {
     }
 
     // ---- wait for the control plane --------------------------------------
+    let control_started = Instant::now();
     let secret = {
         let state = app.state();
         state.secret.clone()
@@ -1456,6 +1489,14 @@ async fn connect_inner(app: AppHandle) -> Result<()> {
         }
     }
 
+    log_line(&app, "info", format!(
+        "запуск туннеля за {} мс (подготовка {} мс, гео-наборы {} мс, запуск ядра {} мс, настройка {} мс)",
+        started.elapsed().as_millis(),
+        geo_started.duration_since(started).as_millis(),
+        core_started.duration_since(geo_started).as_millis(),
+        control_started.duration_since(core_started).as_millis(),
+        control_started.elapsed().as_millis(),
+    ));
     let since = now_ms();
     set_status(&app, |s| {
         s.state = ConnState::Connected;
@@ -1463,7 +1504,7 @@ async fn connect_inner(app: AppHandle) -> Result<()> {
         s.since_ms = Some(since);
         s.routed_id = initial_id.unwrap_or_default();
         // Туннель поднят, но «Подключено» на экране появится после первой
-        // удачной проверки сервера — её сделает сторож через секунду-другую.
+        // удачной проверки сервера.
         s.link = Link::Connecting;
         s.system_proxy = tunnel_mode == TunnelMode::SystemProxy;
     });
@@ -1492,10 +1533,8 @@ fn spawn_countries_retry(app: AppHandle, mixed_port: u16) {
     });
 }
 
-/// Гео-наборы, которые не скачались до подключения, — ещё одна попытка, уже
-/// через туннель. Без неё «блокировать рекламу» молча не работает ровно там,
-/// где GitHub недоступен напрямую. Удалось — ядро перезапускается с ними;
-/// нет — правило так и остаётся выключенным, предупреждение уже в журнале.
+/// Через туннель догружаем недостающие наборы и обновляем старые копии.
+/// Перезапуск нужен только для правил, которые впервые удалось включить.
 fn spawn_rule_set_retry(
     app: AppHandle,
     session: u64,
@@ -1503,33 +1542,30 @@ fn spawn_rule_set_retry(
     available: &HashSet<String>,
     mixed_port: u16,
 ) {
-    let missing: Vec<ruleset::Spec> = required_rule_sets(split)
+    let dir = app.state().paths.rule_set_dir.clone();
+    let pending: Vec<_> = required_rule_sets(split)
         .into_iter()
-        .filter(|spec| !available.contains(&spec.tag))
+        .filter(|spec| !available.contains(&spec.tag) || !ruleset::is_fresh(&ruleset::path_for(&dir, &spec.tag)))
         .collect();
-    if missing.is_empty() {
+    if pending.is_empty() {
         return;
     }
-    let dir = {
-        let state = app.state();
-        let dir = state.paths.rule_set_dir.clone();
-        dir
-    };
+    let in_use = available.clone();
     tokio::spawn(async move {
         let proxy = format!("http://127.0.0.1:{mixed_port}");
-        let outcome = ruleset::ensure_via(&missing, &dir, Some(&proxy)).await;
-        if outcome.available.is_empty() {
+        let outcome = ruleset::ensure_via(&pending, &dir, Some(&proxy)).await;
+        if app.state().session.load(Ordering::SeqCst) != session {
             return;
         }
-        let ours = {
-            let state = app.state();
-            let ours = state.session.load(Ordering::SeqCst) == session;
-            ours
-        };
-        if !ours {
+        for failure in outcome.failures {
+            log_line(&app, "warn", format!("гео-набор {failure}"));
+        }
+        // Обновлённые версии подхватит следующий запуск без обрыва связи.
+        // Перезапуск нужен только для ранее отсутствовавших правил.
+        let tags: Vec<_> = outcome.available.difference(&in_use).cloned().collect();
+        if tags.is_empty() {
             return;
         }
-        let tags: Vec<String> = outcome.available.into_iter().collect();
         log_line(
             &app,
             "info",
@@ -2754,7 +2790,9 @@ async fn probe_delays(
         // Один узел, который ядро не примет, сорвал бы замер для всех. Замер
         // всегда ведёт sing-box, поэтому Veil в него не попадает и при Aura.
         let mut nodes = nodes_for_core(state, ids).ok()?;
-        nodes.retain(|n| !n.needs_aura());
+        if nodes.iter().any(ServerNode::needs_aura) {
+            Arc::make_mut(&mut nodes).retain(|n| !n.needs_aura());
+        }
         // Просят один-два узла — ядро поднимается только с ними: на пуле в
         // тысячи серверов конфиг целиком — секунды старта и сотни мегабайт ради
         // одной строки. Активный узел в конфиге не нужен: build() без него

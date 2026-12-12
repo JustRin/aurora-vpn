@@ -74,6 +74,9 @@ async fn connect_inner(mut io: BoxStream, opts: &WsOptions, server: &str, upgrad
     }
 
     if upgrade_only {
+        if end == filled {
+            return Ok(io);
+        }
         return Ok(Box::new(Prefilled { io, buf, pos: end, end: filled }));
     }
     Ok(Box::new(WsStream {

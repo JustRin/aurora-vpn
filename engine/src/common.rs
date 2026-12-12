@@ -16,6 +16,27 @@ pub type BoxStream = Box<dyn AsyncStream>;
 
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Коротким ответам и простаивающим потокам не нужны 64 КиБ на каждый
+/// слой протокола. При заполнении возвращаем прежний размер для крупных
+/// записей и чтения нескольких записей за один системный вызов.
+pub const INITIAL_READ: usize = 4096;
+
+pub fn record_space<'a>(buf: &'a mut Vec<u8>, pos: &mut usize, end: &mut usize) -> io::Result<&'a mut [u8]> {
+    let full = *end == buf.len();
+    if *pos > 0 {
+        buf.copy_within(*pos..*end, 0);
+        *end -= *pos;
+        *pos = 0;
+    }
+    if full && buf.len() < 64 * 1024 {
+        buf.resize(64 * 1024, 0);
+    }
+    if *end == buf.len() {
+        return Err(invalid("запись не помещается в буфер чтения"));
+    }
+    Ok(&mut buf[*end..])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Host {
     Ip(IpAddr),
@@ -494,6 +515,23 @@ pub fn parse_uuid(text: &str) -> Option<[u8; 16]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_buffer_grows_only_when_full_and_keeps_unread_bytes() {
+        let mut buf = vec![0; INITIAL_READ];
+        buf[8..12].copy_from_slice(b"tail");
+        let (mut pos, mut end) = (8, 12);
+        assert_eq!(record_space(&mut buf, &mut pos, &mut end).unwrap().len(), INITIAL_READ - 4);
+        assert_eq!(&buf[pos..end], b"tail");
+        end = buf.len();
+        let remaining = record_space(&mut buf, &mut pos, &mut end).unwrap();
+        assert_eq!(remaining.len(), 64 * 1024 - INITIAL_READ);
+        assert_eq!(&buf[..4], b"tail");
+        end = buf.len();
+        assert!(record_space(&mut buf, &mut pos, &mut end).is_err());
+        pos = end;
+        assert_eq!(record_space(&mut buf, &mut pos, &mut end).unwrap().len(), 64 * 1024);
+    }
 
     #[test]
     fn socks_address_roundtrip() {

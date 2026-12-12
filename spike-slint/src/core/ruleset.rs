@@ -45,11 +45,11 @@ pub fn path_for(dir: &Path, tag: &str) -> PathBuf {
     dir.join(format!("{tag}.srs"))
 }
 
-fn is_fresh(path: &Path) -> bool {
+pub fn is_fresh(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if meta.len() == 0 {
+    if !meta.is_file() || meta.len() == 0 {
         return false;
     }
     meta.modified()
@@ -57,6 +57,10 @@ fn is_fresh(path: &Path) -> bool {
         .and_then(|t| SystemTime::now().duration_since(t).ok())
         .map(|age| age < MAX_AGE)
         .unwrap_or(false)
+}
+
+pub fn cached(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
 pub struct Outcome {
@@ -82,7 +86,19 @@ pub async fn ensure_via(specs: &[Spec], dir: &Path, proxy: Option<&str>) -> Outc
     let mut available = HashSet::new();
     let mut failures = Vec::new();
 
-    if specs.is_empty() {
+    // Подключение использует и старую копию. Недельное обновление идёт
+    // через уже работающий туннель, без ожидания GitHub перед каждым стартом.
+    let mut pending = Vec::new();
+    for spec in specs {
+        let path = path_for(dir, &spec.tag);
+        let usable = if proxy.is_none() { cached(&path) } else { is_fresh(&path) };
+        if usable {
+            available.insert(spec.tag.clone());
+        } else {
+            pending.push((spec, path));
+        }
+    }
+    if pending.is_empty() {
         return Outcome { available, failures };
     }
     if let Err(e) = std::fs::create_dir_all(dir) {
@@ -102,23 +118,33 @@ pub async fn ensure_via(specs: &[Spec], dir: &Path, proxy: Option<&str>) -> Outc
     };
     let client = builder.build().ok();
 
-    for spec in specs {
-        let path = path_for(dir, &spec.tag);
-        if is_fresh(&path) {
-            available.insert(spec.tag.clone());
-            continue;
-        }
-
-        let downloaded = match &client {
-            Some(client) => download_any(client, &spec.url, &path).await,
-            None => Err("HTTP-клиент недоступен".to_string()),
+    // Всего до пяти наборов. При первой установке таймауты источников
+    // не должны складываться по числу включённых фильтров.
+    let mut downloads = tokio::task::JoinSet::new();
+    for (spec, path) in pending {
+        let spec = spec.clone();
+        let client = client.clone();
+        downloads.spawn(async move {
+            let result = match client {
+                Some(client) => download_any(&client, &spec.url, &path).await,
+                None => Err("HTTP-клиент недоступен".to_string()),
+            };
+            (spec, path, result)
+        });
+    }
+    while let Some(result) = downloads.join_next().await {
+        let (spec, path, downloaded) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                failures.push(error.to_string());
+                continue;
+            }
         };
-
         match downloaded {
             Ok(()) => {
                 available.insert(spec.tag.clone());
             }
-            Err(reason) if path.is_file() => {
+            Err(reason) if cached(&path) => {
                 // Stale but usable.
                 available.insert(spec.tag.clone());
                 failures.push(format!(
@@ -170,9 +196,12 @@ async fn download(client: &reqwest::Client, url: &str, path: &Path) -> Result<()
 
     // Write via a temporary file: a partially written .srs would be accepted as
     // "present" on the next run and then rejected by the core.
-    let tmp = path.with_extension("srs.part");
-    std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    // Обновление от предыдущего сеанса может ещё завершаться при переподключении.
+    let tmp = path.with_extension(format!("{}.part", uuid::Uuid::new_v4()));
+    if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(e.to_string());
+    }
     Ok(())
 }
 
@@ -212,6 +241,27 @@ mod tests {
         assert!(outcome.available.is_empty(), "nothing should be usable");
         assert_eq!(outcome.failures.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stale_cache_starts_offline_but_is_marked_for_refresh() {
+        let dir = std::env::temp_dir().join(format!("aurora-ruleset-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = Spec { tag: "geoip-ru".into(), url: "invalid:offline".into() };
+        let path = path_for(&dir, &spec.tag);
+        let file = std::fs::File::create(&path).unwrap();
+        assert!(!cached(&path));
+        file.set_len(10).unwrap();
+        file.set_modified(SystemTime::now() - MAX_AGE - Duration::from_secs(5)).unwrap();
+        drop(file);
+        let outcome = ensure(std::slice::from_ref(&spec), &dir).await;
+        assert!(outcome.available.contains(&spec.tag));
+        assert!(outcome.failures.is_empty());
+        assert!(!is_fresh(&path));
+        let refresh = ensure_via(&[spec], &dir, Some("http://127.0.0.1:1")).await;
+        assert!(refresh.available.contains("geoip-ru"));
+        assert_eq!(refresh.failures.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
