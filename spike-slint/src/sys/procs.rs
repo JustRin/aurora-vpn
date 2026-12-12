@@ -8,6 +8,49 @@ use serde::Serialize;
 #[cfg(not(target_os = "android"))]
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
+/// Память в байтах. Без дочернего процесса измеряем само приложение.
+pub struct Memory {
+    pub private: Option<u64>,
+    pub working_set: u64,
+}
+
+#[cfg(windows)]
+pub fn memory(child: Option<&std::process::Child>) -> Option<Memory> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // У процесса уже есть открытый дескриптор. Оба счётчика получаем за
+    // один вызов, без снимка всех процессов системы и поиска по имени.
+    unsafe {
+        let handle = child.map_or_else(|| GetCurrentProcess(), |c| c.as_raw_handle());
+        let mut counters: PROCESS_MEMORY_COUNTERS_EX2 = std::mem::zeroed();
+        counters.cb = std::mem::size_of_val(&counters) as u32;
+        let ptr = &mut counters as *mut _ as *mut PROCESS_MEMORY_COUNTERS;
+        if K32GetProcessMemoryInfo(handle, ptr, counters.cb) == 0 {
+            return None;
+        }
+        Some(Memory {
+            private: Some(counters.PrivateWorkingSetSize as u64),
+            working_set: counters.WorkingSetSize as u64,
+        })
+    }
+}
+
+#[cfg(not(windows))]
+pub fn memory(child: Option<&std::process::Child>) -> Option<Memory> {
+    let pid = sysinfo::Pid::from_u32(child.map_or_else(std::process::id, std::process::Child::id));
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_memory(),
+    );
+    Some(Memory { private: None, working_set: system.process(pid)?.memory() })
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunningApp {
@@ -83,4 +126,12 @@ pub fn running_apps(include_system: bool) -> Vec<RunningApp> {
             .then(a.path.cmp(&b.path))
     });
     apps
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn current_process_reports_both_working_sets() {
+    let sample = memory(None).expect("GetProcessMemoryInfo");
+    let private = sample.private.unwrap();
+    assert!(private > 0 && private <= sample.working_set);
 }

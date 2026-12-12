@@ -14,7 +14,7 @@
 //! а не машины. Живой пример — сервер в Нидерландах на американской подсети:
 //! SagerNet отвечал `us`, DB-IP отвечает `nl`, и прав второй.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Mutex;
 
 use crate::error::{AppError, Result};
 use crate::state::AppState;
@@ -52,13 +52,6 @@ pub struct Country {
     pub code: String,
     pub ru: String,
     pub en: String,
-}
-
-/// Результат обновления карты стран: актуальный кэш и необязательная причина,
-/// почему новые адреса не удалось определить.
-pub struct ResolveOutcome {
-    pub countries: HashMap<String, Country>,
-    pub error: Option<String>,
 }
 
 pub fn db_path(state: &AppState) -> PathBuf {
@@ -176,7 +169,7 @@ async fn fetch(client: &reqwest::Client, url: &str, path: &Path) -> Result<()> {
         // загрузка не должна подменить готовую базу.
         let temp = target.with_extension("part");
         std::fs::write(&temp, &plain)?;
-        if let Err(err) = maxminddb::Reader::open_readfile(&temp) {
+        if let Err(err) = maxminddb::Reader::from_source(plain) {
             let _ = std::fs::remove_file(&temp);
             return Err(AppError::msg(format!("база стран повреждена: {err}")));
         }
@@ -335,50 +328,25 @@ async fn resolve(address: &str, doh_clients: &[reqwest::Client]) -> Option<IpAdd
     resolve_doh(doh_clients, host).await
 }
 
-/// Дополнить кэш странами адресов, которых в нём ещё нет.
-///
-/// Возвращает полную карту «адрес → страна», в том числе уже известное:
-/// интерфейс перерисовывает список целиком, и отдавать ему половину смысла нет.
-pub async fn resolve_nodes_via(state: &AppState, proxy: Option<&str>) -> ResolveOutcome {
-    let mut cache: HashMap<String, Country> = {
-        let mem = state.countries.read();
-        if !mem.is_empty() {
-            mem.clone()
-        } else {
-            state.store.load(CACHE)
-        }
-    };
-
-    let unknown: Vec<String> = {
+/// Возвращаем новый снимок только если нашли хотя бы одну новую страну.
+pub async fn resolve_nodes_via(
+    state: &AppState,
+    proxy: Option<&str>,
+) -> Result<Option<Arc<HashMap<String, Country>>>> {
+    let unknown: HashSet<String> = {
+        let known = state.countries.read();
         let nodes = state.nodes.read();
-        let mut seen: Vec<String> = Vec::new();
-        for node in nodes.iter() {
-            if !node.address.trim().is_empty()
-                && !cache.contains_key(&node.address)
-                && !seen.contains(&node.address)
-            {
-                seen.push(node.address.clone());
-            }
-        }
-        seen
+        nodes.iter()
+            .map(|node| &node.address)
+            .filter(|addr| !addr.trim().is_empty() && !known.contains_key(*addr))
+            .cloned()
+            .collect()
     };
     if unknown.is_empty() {
-        return ResolveOutcome {
-            countries: cache,
-            error: None,
-        };
+        return Ok(None);
     }
 
-    let db = match ensure_db_via(state, proxy).await {
-        Ok(db) => db,
-        Err(err) => {
-            return ResolveOutcome {
-                countries: cache,
-                error: Some(err.to_string()),
-            };
-        }
-    };
-
+    let db = ensure_db_via(state, proxy).await?;
     let mut doh_clients: Vec<reqwest::Client> = Vec::new();
     if let Some(p) = proxy {
         if let Ok(client) = build_client(Some(p), RESOLVE_TIMEOUT) {
@@ -389,48 +357,42 @@ pub async fn resolve_nodes_via(state: &AppState, proxy: Option<&str>) -> Resolve
         doh_clients.push(client);
     }
     let doh_clients = Arc::new(doh_clients);
-    let sem = Arc::new(Semaphore::new(RESOLVE_CONCURRENCY));
-
+    // Ограничиваем число самих задач, включая ожидающие своей очереди.
     let mut tasks = tokio::task::JoinSet::new();
-    for address in unknown {
-        let sem = sem.clone();
-        let clients = doh_clients.clone();
-        tasks.spawn(async move {
-            let _permit = sem.acquire().await.ok()?;
-            let ip = resolve(&address, &clients).await?;
-            Some((address, ip))
-        });
-    }
-
-    let mut resolved: Vec<(String, IpAddr)> = Vec::new();
-    while let Some(res) = tasks.join_next().await {
-        if let Ok(Some(pair)) = res {
+    let mut resolved = Vec::new();
+    let mut addresses = unknown.into_iter();
+    loop {
+        while tasks.len() < RESOLVE_CONCURRENCY {
+            let Some(address) = addresses.next() else { break };
+            let clients = doh_clients.clone();
+            tasks.spawn(async move {
+                let ip = resolve(&address, &clients).await?;
+                Some((address, ip))
+            });
+        }
+        let Some(result) = tasks.join_next().await else { break };
+        if let Ok(Some(pair)) = result {
             resolved.push(pair);
         }
     }
     if resolved.is_empty() {
-        return ResolveOutcome {
-            countries: cache,
-            error: None,
-        };
+        return Ok(None);
     }
 
     let found = tokio::task::spawn_blocking(move || lookup_all(&db, &resolved))
         .await
         .unwrap_or_default();
     if found.is_empty() {
-        return ResolveOutcome {
-            countries: cache,
-            error: None,
-        };
+        return Ok(None);
     }
-    cache.extend(found);
-    *state.countries.write() = cache.clone();
-    let _ = state.store.save(CACHE, &cache);
-    ResolveOutcome {
-        countries: cache,
-        error: None,
+    // Пока шёл DNS, другая подписка тоже могла дополнить кэш.
+    let mut cache = state.countries.write();
+    if found.keys().all(|addr| cache.contains_key(addr)) {
+        return Ok(None);
     }
+    Arc::make_mut(&mut cache).extend(found);
+    let _ = state.store.save(CACHE, &*cache);
+    Ok(Some(cache.clone()))
 }
 
 /// Разобрать базу один раз на всю пачку адресов.

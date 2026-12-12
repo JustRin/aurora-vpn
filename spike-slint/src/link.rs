@@ -746,7 +746,7 @@ fn wg_conf_node(text: &str) -> Result<ServerNode> {
         let original_key = key.trim();
         let key = original_key.to_ascii_lowercase();
         let value = value.trim();
-        let awg = &mut node.awg;
+        let awg = std::sync::Arc::make_mut(&mut node.awg);
 
         match section {
             Section::Interface => match key.as_str() {
@@ -805,7 +805,7 @@ fn wg_conf_node(text: &str) -> Result<ServerNode> {
                     } else if value.contains('-') {
                         // AmneziaWG 3.x re-picks the interval from a range;
                         // its low end serves wherever one number is needed.
-                        node.awg.keepalive_range = value.to_string();
+                        awg.keepalive_range = value.to_string();
                         let low = value.split('-').next().unwrap_or("").trim();
                         node.keepalive = low.parse().unwrap_or(0);
                     } else {

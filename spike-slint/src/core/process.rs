@@ -244,6 +244,12 @@ impl CoreSupervisor {
         }
     }
 
+    /// Встроенный движок уже учтён в памяти приложения.
+    pub fn running_child(&mut self) -> Option<&Child> {
+        let child = self.child.as_mut()?;
+        matches!(child.try_wait(), Ok(None)).then_some(child)
+    }
+
     /// Spawn the core. `on_log` is invoked for every captured line, from a
     /// dedicated reader thread.
     pub fn start<F>(&mut self, config: &Path, on_log: F) -> Result<u32>

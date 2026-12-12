@@ -177,18 +177,13 @@ fn apply_snapshot(ui: &AppWindow, snap: &Snapshot) {
 
     view::with(|v| {
         v.nodes = snap.nodes.clone();
+        v.countries = snap.countries.clone();
         v.subs = snap.subscriptions.clone();
         v.latency = snap.latency.clone();
         v.status = snap.status.clone();
         v.traffic = snap.traffic;
         v.active_id = snap.active_id.clone();
     });
-    view::render_status(ui);
-    view::render_nodes(ui);
-    view::render_subs(ui);
-    view::render_traffic(ui);
-    view::render_uptime(ui);
-
     write_settings(ui, &snap.settings, snap.autostart);
     write_warp(ui, snap.warp_registered, "");
     // Язык теперь известен — строки, которые собирает Rust, надо переснять:
@@ -198,6 +193,7 @@ fn apply_snapshot(ui: &AppWindow, snap: &Snapshot) {
     view::render_nodes(ui);
     view::render_subs(ui);
     view::render_traffic(ui);
+    view::render_uptime(ui);
 
     write_split(ui, &snap.split);
     render_apps(ui, &snap.split);
@@ -1769,33 +1765,47 @@ pub fn after_start(ui: &AppWindow, handle: &AppHandle) {
     repeat.start(slint::TimerMode::Repeated, UPDATE_CHECK, check);
     keep(repeat);
 
-    // Живые цифры карточки ресурсов: своя память процесса и полный working set.
-    {
-        let weak = ui.as_weak();
-        let mut probe = sysinfo::System::new();
-        let pid = sysinfo::Pid::from_u32(std::process::id());
-        let timer = slint::Timer::default();
-        timer.start(
-            slint::TimerMode::Repeated,
-            std::time::Duration::from_secs(2),
-            move || {
-                probe.refresh_processes_specifics(
-                    sysinfo::ProcessesToUpdate::Some(&[pid]),
-                    true,
-                    sysinfo::ProcessRefreshKind::nothing().with_memory(),
-                );
-                let (Some(ui), Some(process)) = (weak.upgrade(), probe.process(pid)) else {
-                    return;
-                };
-                let data = ui.global::<Data>();
-                let full = process.memory() as f64 / (1024.0 * 1024.0);
-                data.set_ws_text(crate::tr(|l| format!("{full:.1} {}", l.unit(2))).into());
-                let private = crate::private_working_set_mb().unwrap_or(full);
-                data.set_mem_text(crate::tr(|l| format!("{private:.1} {}", l.unit(2))).into());
-            },
-        );
-        keep(timer);
-    }
+    // Таймер живёт в SettingsPage и исчезает вместе с ней.
+    let weak = ui.as_weak();
+    let handle = handle.clone();
+    ui.global::<Data>().on_refresh_resources(move || {
+        if let Some(ui) = weak.upgrade() {
+            refresh_resources(&ui, handle.state());
+        }
+    });
+}
+
+fn refresh_resources(ui: &AppWindow, state: &AppState) {
+    let data = ui.global::<Data>();
+    let mb = |bytes: Option<u64>| -> slint::SharedString {
+        match bytes {
+            Some(n) => crate::tr(|l| format!("{:.1} {}", n as f64 / 1048576.0, l.unit(2))).into(),
+            None => "—".into(),
+        }
+    };
+    let own = procs::memory(None);
+    data.set_mem_text(mb(own.as_ref().and_then(|m| m.private)));
+    data.set_ws_text(mb(own.map(|m| m.working_set)));
+
+    // Запуск и остановка ядра могут занять секунды. Не ждём их в UI-потоке.
+    let (Some(mut core), Some(mut xray)) = (state.core.try_lock(), state.xray.try_lock()) else {
+        return;
+    };
+    let child_memory = |child: &std::process::Child| {
+        mb(procs::memory(Some(child)).map(|m| m.private.unwrap_or(m.working_set)))
+    };
+    let label = core.engine().label();
+    let running = core.is_running();
+    let engine_mem = core.running_child().map(child_memory);
+    let xray_mem = xray.as_mut().and_then(|x| x.running_child()).map(child_memory);
+    drop(xray);
+    drop(core);
+
+    data.set_engine_label(label.into());
+    data.set_engine_running(running);
+    data.set_process_count(1 + i32::from(engine_mem.is_some()) + i32::from(xray_mem.is_some()));
+    data.set_engine_memory(engine_mem.unwrap_or_default());
+    data.set_xray_memory(xray_mem.unwrap_or_default());
 }
 
 // ---------------------------------------------------------------------- qr

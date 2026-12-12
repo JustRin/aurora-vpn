@@ -183,7 +183,6 @@ export global Str {
     out property <string> set-close-to-tray: root.tr(["Закрытие окна сворачивает в трей", "Closing the window minimizes to tray", "关闭窗口时最小化到托盘", "ウィンドウを閉じたらトレイへ最小化する", "창을 닫으면 트레이로 최소화", "إغلاق النافذة يصغّرها إلى شريط النظام", "Fechar a janela minimiza para a bandeja"]);
     out property <string> set-close-to-tray-desc: root.tr(["Выключено — крестик полностью завершает работу и разрывает соединение.", "Off — the close button quits completely and drops the connection.", "关闭时，关闭按钮会完全退出应用并断开连接。", "オフのとき、閉じるボタンは完全に終了し接続も切れます。", "끄면 닫기 버튼이 앱을 완전히 종료하고 연결도 끊습니다.", "عند الإيقاف، يُنهي زر الإغلاق التطبيق تمامًا ويقطع الاتصال.", "Desligado — o botão de fechar encerra tudo e derruba a conexão."]);
     out property <string> set-resources-section-caps: root.tr(["ПОТРЕБЛЕНИЕ РЕСУРСОВ", "RESOURCE USAGE", "资源占用", "リソース使用量", "자원 사용량", "استهلاك الموارد", "USO DE RECURSOS"]);
-    out property <string> set-res-core: root.tr(["Ядро sing-box", "sing-box core", "sing-box 内核", "sing-box コア", "sing-box 코어", "نواة sing-box", "núcleo sing-box"]);
     out property <string> set-about-section-caps: root.tr(["О ПРИЛОЖЕНИИ", "ABOUT", "关于", "情報", "정보", "حول", "SOBRE"]);
     out property <string> set-app-version: root.tr(["Версия приложения", "App version", "应用版本", "アプリのバージョン", "앱 버전", "إصدار التطبيق", "Versão do aplicativo"]);
     out property <string> fmt-no-tls: root.tr(["без TLS", "no TLS", "无 TLS", "TLS なし", "TLS 없음", "بلا TLS", "sem TLS"]);
@@ -397,8 +396,7 @@ export global Str {
     out property <string> dash-power-hint: root.tr(["Нажмите кнопку питания, чтобы поднять туннель.", "Press the power button to bring the tunnel up.", "按下电源按钮即可建立隧道。", "電源ボタンを押すとトンネルが張られます。", "전원 버튼을 누르면 터널이 올라갑니다.", "اضغط زر التشغيل لرفع النفق.", "Pressione o botão de ligar para subir o túnel."]);
     // Заголовок списка приложений: в вебе split.appsCount со своим {count}.
     out property <string> split-apps-caps: root.tr(["ПРИЛОЖЕНИЯ", "APPS", "应用", "アプリ", "앱", "التطبيقات", "APLICATIVOS"]);
-    // Демо-число карточки ресурсов: своё, потому что единица тоже переводится.
-    out property <string> set-core-mem-demo: root.tr(["38.4 МБ", "38.4 MB", "38.4 MB", "38.4 MB", "38.4 MB", "38.4 م.بايت", "38,4 MB"]);
+    out property <string> set-core-embedded: root.tr(["Учтено в памяти приложения", "Included in app memory", "已计入应用内存", "アプリのメモリに含まれます", "앱 메모리에 포함됨", "مُحتسبة ضمن ذاكرة التطبيق", "Incluída na memória do aplicativo"]);
     out property <string> set-core-processes: root.tr(["процессов: 1", "1 process", "1 个进程", "1 プロセス", "프로세스 1개", "عملية واحدة", "1 processo"]);
     out property <string> set-core-stopped: root.tr(["не запущено", "not running", "未运行", "停止中", "실행 중 아님", "غير مُشغَّلة", "não está rodando"]);
     out property <string> set-mem-private: root.tr(["Своя память (как в диспетчере задач)", "Private memory (as in Task Manager)", "专用内存（与任务管理器一致）", "専用メモリ（タスク マネージャーと同じ）", "전용 메모리(작업 관리자와 동일)", "الذاكرة الخاصة (كما في «مدير المهام»)", "Memória privada (como no Gerenciador de Tarefas)"]);

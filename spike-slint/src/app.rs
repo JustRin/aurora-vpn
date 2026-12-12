@@ -32,14 +32,14 @@ pub enum Event {
     Status(Status),
     Traffic(Traffic),
     Log(LogLine),
-    Nodes(Vec<ServerNode>),
+    Nodes(Arc<Vec<ServerNode>>),
     Subscriptions(Vec<Subscription>),
     Latency(HashMap<String, Option<u32>>),
     /// Узлы, которые сейчас меряются. Приходит в начале обхода и пустым в
     /// конце; значения по одному подъезжают своим чередом в Latency.
     Measuring(std::collections::HashSet<String>),
     /// Адрес узла → страна.
-    Countries(HashMap<String, crate::core::geoip::Country>),
+    Countries(Arc<HashMap<String, crate::core::geoip::Country>>),
     UpdateProgress(UpdateProgress),
     /// Найдено ядро от прошлого сеанса: спросить, снимать ли его.
     Orphan(crate::core::process::Orphan),

@@ -119,6 +119,12 @@ component ValueRow inherits HorizontalLayout {
 export component SettingsPage inherits ScrollArea {
     in property <string> mem-text;
     in property <string> ws-text;
+    init => { Data.refresh-resources(); }
+    Timer {
+        running: true;
+        interval: 2s;
+        triggered => { Data.refresh-resources(); }
+    }
     pad: 28px;
 
     HorizontalLayout {
@@ -370,14 +376,21 @@ export component SettingsPage inherits ScrollArea {
             }
             Divider { }
             ValueRow {
-                label: Str.set-res-core;
-                desc: Data.connected ? Str.set-core-processes : Str.set-core-stopped;
-                value: Data.connected ? Str.set-core-mem-demo : "—";
+                label: Str.set-tab-core + " " + Data.engine-label;
+                desc: !Data.engine-running ? Str.set-core-stopped
+                    : Data.engine-memory == "" ? Str.set-core-embedded : Str.set-core-processes;
+                value: Data.engine-memory == "" ? "—" : Data.engine-memory;
+            }
+            if Data.xray-memory != "": Divider { }
+            if Data.xray-memory != "": ValueRow {
+                label: "Xray";
+                desc: Str.set-core-processes;
+                value: Data.xray-memory;
             }
             Divider { }
             ValueRow {
                 label: Str.set-process-count;
-                value: Data.connected ? "2" : "1";
+                value: "\{Data.process-count}";
             }
         }
 

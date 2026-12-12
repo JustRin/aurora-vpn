@@ -1,3 +1,5 @@
+use std::sync::{Arc, OnceLock};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -211,7 +213,7 @@ pub struct ServerNode {
     // ---- amneziawg ----
     /// Left out of the stored node when empty: only AmneziaWG nodes carry it.
     #[serde(skip_serializing_if = "AwgParams::is_empty")]
-    pub awg: AwgParams,
+    pub awg: Arc<AwgParams>,
 
     // ---- masque ----
     /// HTTP Basic user of the CONNECT-IP request — the 3x-ui client's email.
@@ -225,6 +227,9 @@ pub struct ServerNode {
 
 impl Default for ServerNode {
     fn default() -> Self {
+        // У большинства узлов параметры AmneziaWG пусты.
+        // Общий пустой набор не требует отдельной аллокации на каждый узел.
+        static EMPTY_AWG: OnceLock<Arc<AwgParams>> = OnceLock::new();
         Self {
             id: String::new(),
             name: String::new(),
@@ -264,7 +269,7 @@ impl Default for ServerNode {
             mtu: 1280,
             keepalive: 30,
             pre_shared_key: String::new(),
-            awg: AwgParams::default(),
+            awg: EMPTY_AWG.get_or_init(Arc::default).clone(),
             username: String::new(),
             subscription_id: None,
             raw_link: String::new(),
@@ -1159,7 +1164,7 @@ mod tests {
                 random_trailers: true,
                 disable_cookies: true,
                 ..Default::default()
-            },
+            }.into(),
             ..Default::default()
         }
     }
@@ -1195,7 +1200,7 @@ mod tests {
     #[test]
     fn an_amneziawg_keepalive_range_reaches_the_peer_as_a_range() {
         let mut node = awg_node();
-        node.awg.keepalive_range = "15-25".into();
+        Arc::make_mut(&mut node.awg).keepalive_range = "15-25".into();
         let out = node.to_endpoint("awg", "", None);
         assert_eq!(out["peers"][0]["persistent_keepalive_interval"], json!("15-25"));
     }

@@ -143,7 +143,8 @@ pub struct AppState {
     pub secret: String,
 
     pub settings: RwLock<Settings>,
-    pub nodes: RwLock<Vec<ServerNode>>,
+    // Интерфейс и фоновые задачи читают один снимок. Менять через edit_nodes().
+    pub nodes: RwLock<Arc<Vec<ServerNode>>>,
     pub subs: RwLock<Vec<Subscription>>,
     pub split: RwLock<SplitConfig>,
     pub active_id: RwLock<String>,
@@ -155,7 +156,7 @@ pub struct AppState {
     /// node id → last measured latency; `None` means "probed and unreachable".
     pub latency: RwLock<HashMap<String, Option<u32>>>,
     /// Адрес узла → страна (из офлайн-базы DB-IP, кэшируется на диске).
-    pub countries: RwLock<HashMap<String, Country>>,
+    pub countries: RwLock<Arc<HashMap<String, Country>>>,
     /// node id → outbound tag of the currently running core.
     pub tags: RwLock<HashMap<String, String>>,
     /// Теги узлов, которые балансировщик вправе мерить и выбирать — состав
@@ -227,6 +228,7 @@ impl AppState {
             let _ = store.save("settings", &settings);
         }
         let mut nodes: Vec<ServerNode> = store.load("servers");
+        nodes.shrink_to_fit();
         // Починка на входе: id должен быть у каждой строки свой. Прежние
         // обновления подписок раздавали один id всем узлам с общим отпечатком
         // (у панелей это десяток строк на одном адресе), а по id адресуются и
@@ -307,13 +309,13 @@ impl AppState {
             store,
             secret: uuid::Uuid::new_v4().to_string(),
             settings: RwLock::new(settings),
-            nodes: RwLock::new(nodes),
+            nodes: RwLock::new(Arc::new(nodes)),
             subs: RwLock::new(subs),
             split: RwLock::new(split),
             active_id: RwLock::new(ui.active_id),
             warp: RwLock::new(warp),
             latency: RwLock::new(HashMap::new()),
-            countries: RwLock::new(countries),
+            countries: RwLock::new(Arc::new(countries)),
             tags: RwLock::new(HashMap::new()),
             candidates: RwLock::new(Vec::new()),
             balancer: Mutex::new(None),
@@ -356,6 +358,11 @@ impl AppState {
 
     pub fn save_settings(&self) -> Result<()> {
         self.store.save("settings", &*self.settings.read())
+    }
+
+    /// Копия нужна только при правке списка, пока читатели держат старую версию.
+    pub fn edit_nodes(&self) -> parking_lot::MappedRwLockWriteGuard<'_, Vec<ServerNode>> {
+        parking_lot::RwLockWriteGuard::map(self.nodes.write(), Arc::make_mut)
     }
 
     pub fn save_nodes(&self) -> Result<()> {

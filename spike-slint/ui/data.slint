@@ -91,6 +91,9 @@ export struct ThemeOption {
     glow-b: color,
 }
 
+// Статус на «Обзоре» учитывает и туннель, и проверку сервера (view::hero).
+export enum Hero { disconnected, connecting, reconnecting, connected, down, error }
+
 // Всё, что приходит из Rust: модели, версии, состояние ядра.
 export global Data {
     in-out property <[ServerNode]> nodes;
@@ -120,10 +123,9 @@ export global Data {
     // Имя сервера, выбранного пользователем (для «с резервом» — основного).
     // Отличается от active-name, пока трафик идёт через другой узел.
     in-out property <string> pinned-name;
-    // Связь через текущий сервер (state::Link): 0 — проверяется после подъёма
-    // туннеля, 1 — переподключение после смены сервера, 2 — работает, 3 —
-    // сервер не отвечает. Красит кольцо кнопки и подпись состояния.
-    in-out property <int> link: 0;
+    in-out property <Hero> hero: Hero.disconnected;
+    // Сам туннель может быть уже поднят, пока сервер ещё проверяется.
+    in-out property <bool> connected;
 
     // Живые показания «Обзора» — их ведут таймеры в main.rs.
     in-out property <string> state-text: "Отключено";
@@ -141,14 +143,17 @@ export global Data {
     in-out property <string> graph-down-line;
     in-out property <string> graph-up-area;
     in-out property <string> graph-up-line;
-    // −1..1, ведётся таймером с ~10 к/с: непрерывный animation-tick() на
-    // программном рендере жёг почти целое ядро на перерисовке хало.
-    in-out property <float> breath;
     // Ширина графика в пикселях: координаты Rust генерирует сразу в них.
     in-out property <length> graph-w;
     // Память самого процесса для карточки ресурсов.
     in-out property <string> mem-text: "…";
     in-out property <string> ws-text: "…";
+    callback refresh-resources();
+    in-out property <string> engine-label;
+    in-out property <bool> engine-running;
+    in-out property <string> engine-memory;
+    in-out property <string> xray-memory;
+    in-out property <int> process-count: 1;
 
     in-out property <bool> testing;      // идёт проверка задержки
     // «37 / 111», пока обход идёт. Пусто — обхода нет.
@@ -156,7 +161,6 @@ export global Data {
     // Идёт проверка одного сервера, а не обход: счётчик «N / всего» не показываем.
     in-out property <bool> test-single;
     in-out property <bool> refreshing;   // обновляются подписки
-    in-out property <bool> connected: true;
     in-out property <bool> elevated: true;
     in-out property <string> app-version: "0.1.10";
     in-out property <string> core-version: "sing-box version 1.13.19";

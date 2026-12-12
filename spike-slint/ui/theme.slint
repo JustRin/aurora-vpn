@@ -181,7 +181,8 @@ export global Icons {
     out property <string> download: "M12 15V3 M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M0 0 m7 10 5 5 5-5";
     // «h.01» из lucide — точка, которую обводка нулевой длины не рисует;
     // как и в остальных иконках здесь, она заменена мини-кругом.
-    out property <string> shield-alert: "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z M12 8v4 M12.6 16a.6 .6 0 1 1-1.2 0 .6 .6 0 1 1 1.2 0z";
+    out property <string> shield: "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z";
+    out property <string> shield-alert: root.shield + " M12 8v4 M12.6 16a.6 .6 0 1 1-1.2 0 .6 .6 0 1 1 1.2 0z";
     // Чтение QR-кода: рамка сканера, монитор, картинка, камера и её
     // переключение, разворот и сворачивание окна предпросмотра.
     out property <string> clipboard-paste: "M15 2H9a1 1 0 0 0-1 1v2c0 .6.4 1 1 1h6c.6 0 1-.4 1-1V3c0-.6-.4-1-1-1z M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h2 M16 4h2a2 2 0 0 1 2 2v2 M11 14h10 M17 10l4 4-4 4";
@@ -206,7 +207,7 @@ export global Icons {
 
 export component Glow inherits Rectangle {
     in property <color> tint;
-    background: @radial-gradient(circle, root.tint 0%, #00000000 62%);
+    background: @radial-gradient(circle, root.tint 0%, root.tint.transparentize(1.0) 62%);
 }
 
 export component Card inherits Rectangle {

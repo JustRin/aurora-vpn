@@ -457,7 +457,7 @@ pub fn build_for(input: &BuildInput, aura_native: bool) -> Result<BuiltConfig> {
     outbounds.push(json!({
         "type": "urltest",
         "tag": TAG_AUTO,
-        "outbounds": auto_members.clone(),
+        "outbounds": auto_members,
         "url": settings.latency_url,
         "interval": "3m",
         "tolerance": 50,
@@ -471,7 +471,7 @@ pub fn build_for(input: &BuildInput, aura_native: bool) -> Result<BuiltConfig> {
         .unwrap_or_else(|| node_tags[0].clone());
 
     let mut selector_members = vec![TAG_AUTO.to_string()];
-    selector_members.extend(node_tags.iter().cloned());
+    selector_members.extend(node_tags);
 
     outbounds.push(json!({
         "type": "selector",
@@ -658,9 +658,9 @@ pub fn build_for(input: &BuildInput, aura_native: bool) -> Result<BuiltConfig> {
     };
 
     let mut dns = Map::new();
-    dns.insert("servers".into(), json!(dns_servers));
+    dns.insert("servers".into(), Value::Array(dns_servers));
     if !dns_rules.is_empty() {
-        dns.insert("rules".into(), json!(dns_rules));
+        dns.insert("rules".into(), Value::Array(dns_rules));
     }
     dns.insert("final".into(), json!(dns_final));
     dns.insert("strategy".into(), json!(strategy));
@@ -824,9 +824,9 @@ pub fn build_for(input: &BuildInput, aura_native: bool) -> Result<BuiltConfig> {
     };
 
     let mut route = Map::new();
-    route.insert("rules".into(), json!(rules));
+    route.insert("rules".into(), Value::Array(rules));
     if !used_rule_sets.is_empty() {
-        route.insert("rule_set".into(), json!(used_rule_sets));
+        route.insert("rule_set".into(), Value::Array(used_rule_sets));
     }
     route.insert("final".into(), json!(route_final));
     route.insert("auto_detect_interface".into(), json!(true));
@@ -860,17 +860,19 @@ pub fn build_for(input: &BuildInput, aura_native: bool) -> Result<BuiltConfig> {
                 "path": cache_path.to_string_lossy(),
                 "store_fakeip": settings.fake_ip
             }
-        },
-        "dns": Value::Object(dns),
-        "inbounds": inbounds,
-        "outbounds": outbounds,
-        "route": Value::Object(route)
+        }
     });
+    // json! сериализует выражения повторно. Деревья уже готовы, переносим их
+    // целиком, чтобы на старте не удваивать конфиг из тысяч исходящих.
+    config["dns"] = Value::Object(dns);
+    config["inbounds"] = Value::Array(inbounds);
+    config["outbounds"] = Value::Array(outbounds);
+    config["route"] = Value::Object(route);
 
     // Omitted rather than left empty: an installation without WireGuard should
     // produce the document it produced before this key existed.
     if !endpoints.is_empty() {
-        config["endpoints"] = json!(endpoints);
+        config["endpoints"] = Value::Array(endpoints);
     }
 
     Ok(BuiltConfig { json: config, tags, candidates: auto_members })
@@ -1679,7 +1681,7 @@ mod tests {
                 jmax: 70,
                 h3: "100-200".into(),
                 ..Default::default()
-            },
+            }.into(),
             ..warp_node(name, id)
         }
     }

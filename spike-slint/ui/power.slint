@@ -1,0 +1,180 @@
+import { Theme, Icons, Glow, NavIcon } from "theme.slint";
+import { Data, Hero } from "data.slint";
+
+// Две дуги сходятся в хвосте и замыкаются полукругом у яркого края.
+// Программный рендер не поворачивает Path, поэтому двигаем его концы.
+component Sweep inherits Rectangle {
+    in property <angle> head;
+    in property <color> tint;
+    property <angle> tail: root.head - 125deg;
+
+    Glow {
+        width: 38px;
+        height: self.width;
+        x: (parent.width - self.width) / 2 + parent.width * 57 / 116 * sin(root.head);
+        y: (parent.height - self.height) / 2 - parent.height * 57 / 116 * cos(root.head);
+        tint: root.tint.transparentize(Theme.dark ? 0.68 : 0.84);
+    }
+    Path {
+        width: parent.width + 4px;
+        height: self.width;
+        x: -2px;
+        y: -2px;
+        viewbox-x: -2;
+        viewbox-y: -2;
+        viewbox-width: 120;
+        viewbox-height: 120;
+        fill: root.tint;
+        MoveTo {
+            x: 58 + 57 * sin(root.tail);
+            y: 58 - 57 * cos(root.tail);
+        }
+        ArcTo {
+            radius-x: 57.75;
+            radius-y: 57.75;
+            sweep: true;
+            x: 58 + 58.5 * sin(root.head);
+            y: 58 - 58.5 * cos(root.head);
+        }
+        ArcTo {
+            radius-x: 1.5;
+            radius-y: 1.5;
+            sweep: true;
+            x: 58 + 55.5 * sin(root.head);
+            y: 58 - 55.5 * cos(root.head);
+        }
+        ArcTo {
+            radius-x: 56.25;
+            radius-y: 56.25;
+            x: 58 + 57 * sin(root.tail);
+            y: 58 - 57 * cos(root.tail);
+        }
+        Close { }
+    }
+}
+
+export component PowerButton inherits Rectangle {
+    width: 132px;
+    height: 132px;
+
+    property <bool> online: Data.hero == Hero.connected;
+    property <bool> waiting: Data.hero == Hero.connecting || Data.hero == Hero.reconnecting;
+    property <bool> idle: Data.hero == Hero.disconnected;
+    property <color> tint: root.online ? Theme.ok
+        : Data.hero == Hero.connecting ? Theme.accent-2
+        : Data.hero == Hero.reconnecting ? Theme.warn
+        : root.idle ? Theme.text-dim : Theme.danger;
+    property <float> reveal: root.online ? 1 : 0;
+    animate reveal { duration: root.online ? 420ms : 180ms; easing: ease-in-out; }
+    animate tint { duration: 220ms; easing: ease-out; }
+
+    // Быстрый ход только во время проверки. После ответа свет медленно
+    // меняет интенсивность, в остальных состояниях таймер остановлен.
+    property <int> frame;
+    property <angle> phase: root.frame * 6deg;
+    property <float> pulse: 0.5 + 0.5 * cos(root.phase);
+    changed waiting => { root.frame = 0; }
+    Timer {
+        running: root.waiting || root.online;
+        interval: root.waiting ? 24ms : 90ms;
+        triggered => { root.frame = mod(root.frame + 1, 60); }
+    }
+
+    Rectangle {
+        width: touch.pressed ? 110px : touch.has-hover ? 120px : 116px;
+        height: self.width;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: self.width / 2;
+        border-width: root.online ? 2px : 1.5px;
+        border-color: root.idle ? (touch.has-hover ? Theme.border-hover : Theme.border-strong)
+            : root.tint.transparentize(root.waiting ? 0.76 : 0.24);
+        background: root.online ? Theme.core-ok-to.mix(Theme.core-to, 0.45)
+            : touch.has-hover ? Theme.core-hover-to : Theme.core-to;
+        animate width, border-color, background { duration: 200ms; easing: ease-out; }
+
+        // Мягкий свет на поверхности. Край блика гаснет до границы диска.
+        Glow {
+            width: parent.width;
+            height: self.width;
+            x: -6px + root.reveal * (root.pulse * 12px - 8px);
+            y: -10px;
+            tint: root.online ? Theme.core-ok-from.mix(Theme.ok, 0.84) : Theme.core-hover-from;
+            animate tint { duration: 240ms; }
+        }
+
+        // Один и тот же обод подсвечивает диск снаружи и изнутри.
+        if root.reveal > 0: Rectangle {
+            width: parent.width * 1.4;
+            height: self.width;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            opacity: root.reveal * (0.34 + 0.46 * root.pulse) * (Theme.dark ? 1 : 0.48);
+            property <length> radius: self.width / 2;
+            background: @radial-gradient(circle self.radius,
+                Theme.ok.transparentize(1) 0%,
+                Theme.ok.transparentize(0.95) 45%,
+                Theme.ok.transparentize(0.86) 62%,
+                Theme.ok.transparentize(0.55) 70%,
+                Theme.ok.transparentize(0.92) 80%,
+                Theme.ok.transparentize(1) 100%);
+        }
+        if root.waiting: Sweep {
+            head: root.phase - 18deg * sin(root.phase);
+            tint: root.tint;
+        }
+
+        NavIcon {
+            width: 40px;
+            height: self.width;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            commands: Icons.power;
+            tint: root.tint;
+            stroke-width: 2.7px;
+            stroke-line-cap: round;
+            opacity: max(0, 1 - 2 * root.reveal);
+        }
+
+        if root.reveal > 0: Rectangle {
+            width: 40px + 10px * root.reveal;
+            height: self.width;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            opacity: clamp(3 * root.reveal - 0.9, 0, 1);
+            property <color> ink: Theme.dark ? Theme.ok.mix(Theme.text, 0.68) : Theme.ok;
+            NavIcon {
+                width: 100%;
+                height: 100%;
+                commands: Icons.shield;
+                tint: parent.ink;
+                fill: Theme.ok.transparentize(0.87);
+                stroke-width: 2.4px;
+                stroke-line-join: round;
+            }
+            // Сначала появляется щит, затем по двум отрезкам проходит галочка.
+            Path {
+                width: 100%;
+                height: 100%;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                stroke: Theme.dark ? Theme.text.mix(Theme.ok, 0.84) : parent.ink;
+                stroke-width: 2.8px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+                property <float> first: clamp((root.reveal - 0.58) / 0.14, 0, 1);
+                property <float> last: clamp((root.reveal - 0.72) / 0.28, 0, 1);
+                MoveTo { x: 8.4; y: 11.8; }
+                LineTo { x: 8.4 + 2.4 * first; y: 11.8 + 2.4 * first; }
+                LineTo {
+                    x: 8.4 + 2.4 * first + 4.9 * last;
+                    y: 11.8 + 2.4 * first - 4.9 * last;
+                }
+            }
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { Data.toggle-power(); }
+    }
+}

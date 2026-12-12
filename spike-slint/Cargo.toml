@@ -25,7 +25,7 @@ sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 # Свой движок: живёт в этом же процессе. Его код собирается под профиль приложения,
 # поэтому горячие крейты подняты до opt-level 3 ниже.
 aura-engine = { path = "../engine" }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 thiserror = "2"
 parking_lot = "0.12"

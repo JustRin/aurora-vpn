@@ -99,6 +99,7 @@ fn dashboard_popup_survives_traffic_ticks() {
     data.set_active_latency("171 мс".into());
     data.set_active_tier("good".into());
     data.set_connected(true);
+    data.set_hero(Hero::Connected);
     data.set_elevated(true);
     data.set_state_text("Подключено".into());
     data.set_uptime("00:01:00".into());

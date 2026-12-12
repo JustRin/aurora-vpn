@@ -30,7 +30,7 @@ mod warp;
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use i_slint_backend_winit::winit::window::ResizeDirection;
 // Тема системы приходит из winit; своё имя ей нужно, потому что Theme здесь
@@ -577,25 +577,6 @@ fn main() -> Result<(), slint::PlatformError> {
         },
     );
 
-    // Дыхание хало кнопки: 10 к/с достаточно для пульса с периодом 4 с, а
-    // перерисовки становятся в шесть раз реже, чем при animation-tick().
-    let weak = ui.as_weak();
-    let breath_timer = slint::Timer::default();
-    let breath_started = Instant::now();
-    breath_timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_millis(100),
-        move || {
-            if let Some(ui) = weak.upgrade() {
-                let data = ui.global::<Data>();
-                if data.get_connected() {
-                    let phase = breath_started.elapsed().as_secs_f32() / 4.0;
-                    data.set_breath((phase * std::f32::consts::TAU).sin());
-                }
-            }
-        },
-    );
-
     // Последнее перед показом: на маленьком экране окно открывается по его
     // рабочей области, а не по предпочтительному размеру разметки.
     fit_to_work_area(&ui);
@@ -1064,33 +1045,4 @@ fn round_window_corners(window: &i_slint_backend_winit::winit::window::Window) -
 #[cfg(not(windows))]
 fn round_window_corners(_window: &i_slint_backend_winit::winit::window::Window) -> bool {
     true
-}
-
-/// Своя (приватная) память процесса — ровно та цифра, что колонка «Память»
-/// в диспетчере задач: без разделяемых системных DLL.
-#[cfg(windows)]
-fn private_working_set_mb() -> Option<f64> {
-    use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
-    unsafe {
-        let mut counters: PROCESS_MEMORY_COUNTERS_EX2 = std::mem::zeroed();
-        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
-        let ok = K32GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            &mut counters as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
-            counters.cb,
-        );
-        if ok == 0 {
-            return None;
-        }
-        Some(counters.PrivateWorkingSetSize as f64 / (1024.0 * 1024.0))
-    }
-}
-
-#[cfg(not(windows))]
-fn private_working_set_mb() -> Option<f64> {
-    None
 }

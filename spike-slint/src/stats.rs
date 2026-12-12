@@ -1,16 +1,17 @@
 //! Расширенная статистика сессий, приложений и качества VPN-серверов.
 //!
-//! Снимает телеметрию раз в секунду, держит подробный 1-секундный буфер в памяти
-//! для текущей сессии и складывает 10-секундные срезы на диск в подённые файлы
+//! Снимает телеметрию раз в секунду, держит подробный буфер для коротких сессий
+//! и складывает 10-секундные срезы на диск в подённые файлы
 //! `YYYY-MM-DD.jsonl` (прошлые дни сжимаются в `.jsonl.gz`). По умолчанию данные
 //! хранятся 30 дней; при `retention_days == 0` запись на диск не ведётся.
 
 #![allow(dead_code)]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
@@ -116,12 +117,12 @@ pub struct ServerContext {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct AppBucket {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    k: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    n: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    p: String,
+    #[serde(default, skip_serializing_if = "str::is_empty")]
+    k: Arc<str>,
+    #[serde(default, skip_serializing_if = "str::is_empty")]
+    n: Arc<str>,
+    #[serde(default, skip_serializing_if = "str::is_empty")]
+    p: Arc<str>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     d: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -440,13 +441,15 @@ struct Inner {
     last_rtt: HashMap<String, u32>,
     pending_probe: Option<PendingProbe>,
     /// Подробная 1-секундная история текущей сессии (до 10 минут).
-    live_1s: VecDeque<SampleBucket>,
+    live_1s: Vec<Arc<SampleBucket>>,
     /// 10-секундные срезы всей текущей (или последней) сессии в памяти —
     /// работают даже при `retention_days == 0`.
-    session_buckets: Vec<SampleBucket>,
+    session_buckets: Vec<Arc<SampleBucket>>,
+    /// Общие строки путей, имён и ключей приложений в пределах одной сессии.
+    app_strings: HashSet<Arc<str>>,
     /// Текущий незакрытый 10-секундный срез.
     pending_bucket: Option<SampleBucket>,
-    pending_apps: HashMap<String, AppBucket>,
+    pending_apps: HashMap<Arc<str>, AppBucket>,
 }
 
 pub struct StatsRecorder {
@@ -465,8 +468,9 @@ impl StatsRecorder {
                 prev: PrevTelemetry::default(),
                 last_rtt: HashMap::new(),
                 pending_probe: None,
-                live_1s: VecDeque::with_capacity(LIVE_1S_CAPACITY),
+                live_1s: Vec::new(),
                 session_buckets: Vec::new(),
+                app_strings: HashSet::new(),
                 pending_bucket: None,
                 pending_apps: HashMap::new(),
             }),
@@ -493,6 +497,7 @@ impl StatsRecorder {
         g.finish_active_session_locked(started_ms);
         g.live_1s.clear();
         g.session_buckets.clear();
+        g.app_strings.clear();
         g.prev = PrevTelemetry::default();
         g.pending_probe = None;
 
@@ -624,6 +629,7 @@ impl StatsRecorder {
         }
         g.live_1s.clear();
         g.session_buckets.clear();
+        g.app_strings.clear();
         g.pending_bucket = None;
         g.pending_apps.clear();
         if let Some(active) = g.active.as_mut() {
@@ -721,25 +727,25 @@ impl StatsRecorder {
 
 impl Inner {
     /// Снимок активной или только что завершившейся сессии из памяти.
-    fn session_snapshot(&self, now: i64, started_ms: Option<i64>) -> Option<(i64, i64, Vec<SampleBucket>)> {
+    fn session_snapshot(&self, now: i64, started_ms: Option<i64>) -> Option<(i64, i64, Vec<Arc<SampleBucket>>)> {
         let pending = self.pending_bucket.as_ref();
         if self.live_1s.is_empty() && self.session_buckets.is_empty() && pending.is_none() {
             return None;
         }
         let start = started_ms
             .or_else(|| self.session_buckets.first().map(|b| b.ts))
-            .or_else(|| self.live_1s.front().map(|b| b.ts))
+            .or_else(|| self.live_1s.first().map(|b| b.ts))
             .or_else(|| pending.map(|b| b.ts))
             .unwrap_or(now);
         let end = pending
             .map(|b| b.ts + i64::from(b.dur) * 1000)
-            .or_else(|| self.live_1s.back().map(|b| b.ts + i64::from(b.dur) * 1000))
+            .or_else(|| self.live_1s.last().map(|b| b.ts + i64::from(b.dur) * 1000))
             .or_else(|| self.session_buckets.last().map(|b| b.ts + i64::from(b.dur) * 1000))
             .unwrap_or(now);
         // Для сессий до 10 минут доступны посекундные данные, для длинных — 10-секундные срезы.
         let span_s = ((end - start).max(0) / 1000) as usize;
         let buckets = if span_s <= LIVE_1S_CAPACITY && !self.live_1s.is_empty() {
-            self.live_1s.iter().cloned().collect()
+            self.live_1s.clone()
         } else {
             let mut buckets = self.session_buckets.clone();
             buckets.extend(self.pending_bucket_snapshot());
@@ -748,10 +754,10 @@ impl Inner {
         Some((start, end, buckets))
     }
 
-    fn pending_bucket_snapshot(&self) -> Option<SampleBucket> {
+    fn pending_bucket_snapshot(&self) -> Option<Arc<SampleBucket>> {
         let mut b = self.pending_bucket.clone()?;
         b.apps = finalize_apps(&self.pending_apps);
-        Some(b)
+        Some(Arc::new(b))
     }
 
     fn flush_pending_bucket_locked(&mut self) {
@@ -762,10 +768,10 @@ impl Inner {
         bucket.apps = finalize_apps(&self.pending_apps);
         self.pending_apps.clear();
 
-        self.session_buckets.push(bucket.clone());
         if self.retention_days > 0 {
             self.append_bucket_to_disk(&bucket);
         }
+        self.session_buckets.push(Arc::new(bucket));
     }
 
     fn append_bucket_to_disk(&mut self, bucket: &SampleBucket) {
@@ -929,9 +935,9 @@ impl Inner {
 
                     let key = normalize_app_key(&c.path);
                     let entry = by_app.entry(key.clone()).or_insert_with(|| AppBucket {
-                        k: key,
-                        n: app_name_from_path(&c.path),
-                        p: c.path.clone(),
+                        k: key.into(),
+                        n: app_name_from_path(&c.path).into(),
+                        p: c.path.as_str().into(),
                         ..Default::default()
                     });
                     entry.d = entry.d.saturating_add(cd);
@@ -1032,7 +1038,7 @@ impl Inner {
                 (0, 0, 0, 0, 0, 0, 0, 0)
             };
 
-        let sample = SampleBucket {
+        let mut sample = SampleBucket {
             ts: ts_ms,
             dur: dur_s,
             sid: server.id.clone(),
@@ -1088,12 +1094,6 @@ impl Inner {
             }
         }
 
-        // 1-секундный кольцевой буфер.
-        if self.live_1s.len() >= LIVE_1S_CAPACITY {
-            self.live_1s.pop_front();
-        }
-        self.live_1s.push_back(sample.clone());
-
         // 10-секундный срез для истории и диска.
         let need_flush = match &self.pending_bucket {
             Some(b) => {
@@ -1107,17 +1107,31 @@ impl Inner {
             self.flush_pending_bucket_locked();
         }
 
-        match &mut self.pending_bucket {
-            Some(b) => {
-                merge_into_bucket(b, &sample);
-                merge_apps_into_map(&mut self.pending_apps, &sample.apps);
-            }
-            None => {
-                let mut b = sample.clone();
-                let apps = std::mem::take(&mut b.apps);
-                merge_apps_into_map(&mut self.pending_apps, &apps);
-                self.pending_bucket = Some(b);
-            }
+        // После десяти минут отчёт использует только агрегированные срезы.
+        // Не храним второй экземпляр последних 600 отсчётов до отключения.
+        let detailed = self.live_1s.len() < LIVE_1S_CAPACITY
+            && self.session_buckets.first().is_none_or(|first| {
+                !self.live_1s.is_empty()
+                    && (sample.ts - first.ts) / 1000 + i64::from(sample.dur) <= LIVE_1S_CAPACITY as i64
+            });
+        if !detailed {
+            self.live_1s.clear();
+        }
+        share_app_strings(&mut sample.apps, &mut self.app_strings);
+        merge_apps_into_map(&mut self.pending_apps, &sample.apps);
+        if let Some(b) = &mut self.pending_bucket {
+            merge_into_bucket(b, &sample);
+        } else if detailed {
+            let apps = std::mem::take(&mut sample.apps);
+            self.pending_bucket = Some(sample.clone());
+            sample.apps = apps;
+        } else {
+            sample.apps = Vec::new();
+            self.pending_bucket = Some(sample);
+            return;
+        }
+        if detailed {
+            self.live_1s.push(Arc::new(sample));
         }
     }
 }
@@ -1206,9 +1220,9 @@ fn make_app_bucket(
     e: u64,
 ) -> AppBucket {
     AppBucket {
-        k: normalize_app_key(path),
-        n: app_name_from_path(path),
-        p: path.trim().to_string(),
+        k: normalize_app_key(path).into(),
+        n: app_name_from_path(path).into(),
+        p: path.trim().into(),
         d,
         u,
         pd,
@@ -1261,7 +1275,19 @@ fn merge_into_bucket(dst: &mut SampleBucket, src: &SampleBucket) {
     dst.conns = dst.conns.max(src.conns);
 }
 
-fn merge_apps_into_map(map: &mut HashMap<String, AppBucket>, apps: &[AppBucket]) {
+fn share_app_strings(apps: &mut [AppBucket], strings: &mut HashSet<Arc<str>>) {
+    for app in apps {
+        for value in [&mut app.k, &mut app.n, &mut app.p] {
+            if let Some(shared) = strings.get(value.as_ref()) {
+                *value = shared.clone();
+            } else if strings.len() < 4096 {
+                strings.insert(value.clone());
+            }
+        }
+    }
+}
+
+fn merge_apps_into_map(map: &mut HashMap<Arc<str>, AppBucket>, apps: &[AppBucket]) {
     for a in apps {
         let entry = map.entry(a.k.clone()).or_insert_with(|| AppBucket {
             k: a.k.clone(),
@@ -1285,7 +1311,7 @@ fn merge_apps_into_map(map: &mut HashMap<String, AppBucket>, apps: &[AppBucket])
     }
 }
 
-fn finalize_apps(map: &HashMap<String, AppBucket>) -> Vec<AppBucket> {
+fn finalize_apps(map: &HashMap<Arc<str>, AppBucket>) -> Vec<AppBucket> {
     let mut list: Vec<AppBucket> = map
         .values()
         .filter(|a| a.d > 0 || a.u > 0 || a.e > 0 || a.c > 0)
@@ -1419,7 +1445,7 @@ fn server_health(loss_pct: f32, prb_fail: u32, prb_n: u32, dial_fail: u64, dial_
 // --------------------------------------------------------------- report builder
 
 fn build_report(
-    all_buckets: Vec<SampleBucket>,
+    all_buckets: Vec<Arc<SampleBucket>>,
     q: &StatsQuery,
     from_ms: i64,
     to_ms: i64,
@@ -1432,7 +1458,7 @@ fn build_report(
 
     // 2. Применяем фильтр по серверу, если выбран.
     let server_filter = q.server_id.as_deref().filter(|s| !s.is_empty());
-    let filtered: Vec<SampleBucket> = match server_filter {
+    let filtered: Vec<_> = match server_filter {
         Some(sid) => all_buckets.into_iter().filter(|b| b.sid == sid).collect(),
         None => all_buckets,
     };
@@ -1464,13 +1490,9 @@ fn build_report(
 
     // 4. Даунсэмплинг до ~96 точек графика + разбивка приложений на каждую точку.
     let max_points = q.max_points.unwrap_or(DEFAULT_MAX_POINTS).clamp(16, 240);
-    let (points, point_app_lists) = build_chart_points(&filtered, max_points, app_filter.as_deref());
-
-    // 5. Если пользователь кликнул точку на графике (Argus-режим) — отдаём её приложения.
-    let (pinned_point, pinned_apps) = match q.pinned_index {
-        Some(idx) if idx < points.len() => (Some(points[idx].clone()), point_app_lists[idx].clone()),
-        _ => (None, Vec::new()),
-    };
+    let (points, pinned_apps) =
+        build_chart_points(&filtered, max_points, app_filter.as_deref(), q.pinned_index);
+    let pinned_point = q.pinned_index.and_then(|idx| points.get(idx)).cloned();
 
     StatsReport {
         summary,
@@ -1484,7 +1506,7 @@ fn build_report(
     }
 }
 
-fn aggregate_summary(buckets: &[SampleBucket], from_ms: i64, to_ms: i64) -> StatsSummary {
+fn aggregate_summary(buckets: &[Arc<SampleBucket>], from_ms: i64, to_ms: i64) -> StatsSummary {
     let mut down = 0u64;
     let mut up = 0u64;
     let mut pdown = 0u64;
@@ -1558,7 +1580,7 @@ fn aggregate_summary(buckets: &[SampleBucket], from_ms: i64, to_ms: i64) -> Stat
     }
 }
 
-fn aggregate_apps(buckets: &[SampleBucket]) -> Vec<AppStats> {
+fn aggregate_apps(buckets: &[Arc<SampleBucket>]) -> Vec<AppStats> {
     struct Accum {
         key: String,
         name: String,
@@ -1572,16 +1594,16 @@ fn aggregate_apps(buckets: &[SampleBucket]) -> Vec<AppStats> {
         errors: u64,
     }
 
-    let mut map: HashMap<String, Accum> = HashMap::new();
+    let mut map: HashMap<&str, Accum> = HashMap::new();
     let mut grand_total = 0u64;
 
     for b in buckets {
         let dur = u64::from(b.dur.max(1));
         for a in &b.apps {
-            let entry = map.entry(a.k.clone()).or_insert_with(|| Accum {
-                key: a.k.clone(),
-                name: a.n.clone(),
-                path: a.p.clone(),
+            let entry = map.entry(&a.k).or_insert_with(|| Accum {
+                key: a.k.to_string(),
+                name: a.n.to_string(),
+                path: a.p.to_string(),
                 down: 0,
                 up: 0,
                 proxy: 0,
@@ -1591,10 +1613,10 @@ fn aggregate_apps(buckets: &[SampleBucket]) -> Vec<AppStats> {
                 errors: 0,
             });
             if entry.path.is_empty() && !a.p.is_empty() {
-                entry.path = a.p.clone();
+                entry.path = a.p.to_string();
             }
             if entry.name.is_empty() && !a.n.is_empty() {
-                entry.name = a.n.clone();
+                entry.name = a.n.to_string();
             }
             entry.down = entry.down.saturating_add(a.d);
             entry.up = entry.up.saturating_add(a.u);
@@ -1652,7 +1674,7 @@ fn aggregate_apps(buckets: &[SampleBucket]) -> Vec<AppStats> {
     out
 }
 
-fn aggregate_servers(buckets: &[SampleBucket]) -> Vec<ServerStats> {
+fn aggregate_servers(buckets: &[Arc<SampleBucket>]) -> Vec<ServerStats> {
     struct Accum {
         id: String,
         name: String,
@@ -1769,19 +1791,20 @@ fn aggregate_servers(buckets: &[SampleBucket]) -> Vec<ServerStats> {
 }
 
 fn build_chart_points(
-    buckets: &[SampleBucket],
+    buckets: &[Arc<SampleBucket>],
     max_points: usize,
     app_filter: Option<&str>,
-) -> (Vec<ChartPoint>, Vec<Vec<AppStats>>) {
+    pinned_index: Option<usize>,
+) -> (Vec<ChartPoint>, Vec<AppStats>) {
     let n = buckets.len();
     if n == 0 {
         return (Vec::new(), Vec::new());
     }
     let chunk = n.div_ceil(max_points).max(1);
     let mut points = Vec::with_capacity(n.div_ceil(chunk));
-    let mut app_lists = Vec::with_capacity(n.div_ceil(chunk));
+    let mut pinned_apps = Vec::new();
 
-    for group in buckets.chunks(chunk) {
+    for (idx, group) in buckets.chunks(chunk).enumerate() {
         let ts_ms = group.first().map(|b| b.ts).unwrap_or(0);
         let end_ms = group
             .last()
@@ -1821,7 +1844,7 @@ fn build_chart_points(
             }
             if let Some(target_key) = app_filter {
                 for a in &b.apps {
-                    if a.k == target_key {
+                    if a.k.as_ref() == target_key {
                         app_down = app_down.saturating_add(a.d);
                         app_up = app_up.saturating_add(a.u);
                     }
@@ -1873,10 +1896,13 @@ fn build_chart_points(
             server_proto,
             top_apps,
         });
-        app_lists.push(group_apps);
+        // Полная таблица нужна только для закреплённой точки.
+        if pinned_index == Some(idx) {
+            pinned_apps = group_apps;
+        }
     }
 
-    (points, app_lists)
+    (points, pinned_apps)
 }
 
 // --------------------------------------------------------------- disk I/O
@@ -1997,22 +2023,25 @@ fn compute_storage_info(dir: &Path, retention_days: u32) -> StorageInfo {
     }
 }
 
-fn read_jsonl_reader<R: BufRead>(reader: R, from_ms: i64, to_ms: i64, out: &mut Vec<SampleBucket>) {
+fn read_jsonl_reader<R: BufRead>(reader: R, from_ms: i64, to_ms: i64, out: &mut Vec<Arc<SampleBucket>>) {
+    let mut strings = HashSet::new();
     for line in reader.lines() {
         let Ok(line) = line else { break };
         if line.is_empty() {
             continue;
         }
         // Незавершённая последняя строка после аварийного выключения просто пропускается.
-        let Ok(b) = serde_json::from_str::<SampleBucket>(&line) else { continue };
+        let Ok(mut b) = serde_json::from_str::<SampleBucket>(&line) else { continue };
         let end = b.ts + i64::from(b.dur.max(1)) * 1000;
         if end >= from_ms && b.ts <= to_ms {
-            out.push(b);
+            share_app_strings(&mut b.apps, &mut strings);
+            b.apps.shrink_to_fit();
+            out.push(Arc::new(b));
         }
     }
 }
 
-fn load_buckets_range(dir: &Path, from_ms: i64, to_ms: i64) -> Vec<SampleBucket> {
+fn load_buckets_range(dir: &Path, from_ms: i64, to_ms: i64) -> Vec<Arc<SampleBucket>> {
     let start_day = date_of_ms(from_ms) - Duration::days(1);
     let end_day = date_of_ms(to_ms) + Duration::days(1);
     let mut out = Vec::new();
@@ -2048,9 +2077,9 @@ fn merge_disk_and_mem(
     dir: &Path,
     from_ms: i64,
     to_ms: i64,
-    session_buckets: &[SampleBucket],
-    pending: Option<&SampleBucket>,
-) -> Vec<SampleBucket> {
+    session_buckets: &[Arc<SampleBucket>],
+    pending: Option<&Arc<SampleBucket>>,
+) -> Vec<Arc<SampleBucket>> {
     let mut out = load_buckets_range(dir, from_ms, to_ms);
     let seen: HashSet<i64> = out.iter().map(|b| b.ts).collect();
     for b in session_buckets {
@@ -2279,6 +2308,63 @@ mod tests {
         assert_eq!(info.days_stored, 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_session_releases_detail_but_keeps_all_totals_and_app_history() {
+        let dir = temp_dir("long");
+        let rec = StatsRecorder::new(dir.clone(), 0);
+        let start = now_ms() - 700_000;
+        rec.start_session(srv("s", "DE"), start);
+        let tick = |i: u64| {
+            let snap = TelemetrySnapshot {
+                apps_cumulative: true,
+                download: i * 100,
+                apps: vec![TelemetryApp {
+                    path: "C:/app.exe".into(),
+                    down: i * 100,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            rec.record_tick(start + i as i64 * 1000, 1.0, srv("s", "DE"), &snap, None);
+        };
+        for i in 0..600 {
+            tick(i);
+        }
+        assert_eq!(rec.inner.lock().live_1s.len(), LIVE_1S_CAPACITY);
+        assert_eq!(rec.query(&StatsQuery::default()).summary.down_bytes, 59_900);
+        tick(600);
+        tick(601);
+        {
+            let g = rec.inner.lock();
+            assert!(g.live_1s.is_empty());
+            let (_, _, snapshot) = g.session_snapshot(now_ms(), Some(start)).unwrap();
+            assert!(Arc::ptr_eq(&snapshot[0], &g.session_buckets[0]));
+            assert!(Arc::ptr_eq(&snapshot[0].apps[0].p, &snapshot[1].apps[0].p));
+        }
+        for _ in 0..2 {
+            let report = rec.query(&StatsQuery::default());
+            assert_eq!(report.summary.down_bytes, 60_100);
+            assert_eq!(report.apps[0].down_bytes, 60_100);
+            assert_eq!(report.points.len(), 61);
+            rec.end_session();
+        }
+        rec.start_session(srv("s", "DE"), start);
+        tick(0);
+        assert_eq!(rec.inner.lock().live_1s.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_app_records_round_trip_and_share_paths() {
+        let line = r#"{"ts":1000,"dur":10,"apps":[{"k":"app","n":"app.exe","p":"C:/app.exe","d":42}]}"#;
+        let text = format!("{line}\n{line}\n");
+        let mut buckets = Vec::new();
+        read_jsonl_reader(text.as_bytes(), 0, 12_000, &mut buckets);
+        assert_eq!(buckets.len(), 2);
+        assert!(Arc::ptr_eq(&buckets[0].apps[0].p, &buckets[1].apps[0].p));
+        assert_eq!(serde_json::to_string(&buckets[0]).unwrap(), line);
     }
 
     #[test]

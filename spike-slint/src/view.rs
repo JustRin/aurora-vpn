@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
@@ -17,13 +18,13 @@ use crate::core::geoip::Country;
 use crate::model::{Network, Protocol, Security, ServerNode};
 use crate::settings::Subscription;
 use crate::state::{ConnState, Link, Status, Traffic};
-use crate::{tr, AppWindow, Data, Ui};
+use crate::{tr, AppWindow, Data, Hero, Ui};
 
 /// Зеркало того, что показано на экране. Живёт в потоке цикла — трогать его
 /// можно только оттуда, и туда же приходят все события (см. AppHandle::emit).
 #[derive(Default)]
 pub struct View {
-    pub nodes: Vec<ServerNode>,
+    pub nodes: Arc<Vec<ServerNode>>,
     pub latency: HashMap<String, Option<u32>>,
     /// Узлы, у которых замер ещё идёт: точка в строке дышит, а вместо
     /// цифры стоит многоточие. Без этого сотня строк на шесть секунд
@@ -31,7 +32,7 @@ pub struct View {
     pub measuring: std::collections::HashSet<String>,
     /// Адрес узла → страна. Ключ по адресу, а не по узлу: у нескольких узлов
     /// одной панели адрес обычно общий, и страна у них одна.
-    pub countries: HashMap<String, Country>,
+    pub countries: Arc<HashMap<String, Country>>,
     pub subs: Vec<Subscription>,
     pub status: Status,
     pub traffic: Traffic,
@@ -43,22 +44,45 @@ pub struct View {
     pub expanded: Option<std::collections::HashSet<String>>,
     /// История скоростей для графика: те же отсчёты, что рисует TrafficGraph.
     pub graph: crate::Graph,
-    /// Строки списка в порядке `nodes` — ровно то, что лежит в `Data.nodes`.
-    /// Держится рядом, чтобы замер одного узла правил одну строку, а не
-    /// пересобирал четыре тысячи.
-    rows: Vec<crate::ServerNode>,
-    /// id узла → его номер в `nodes` и `rows`.
+    /// id узла → его номер в общем списке для точечных обновлений задержки.
     index: HashMap<String, usize>,
-    /// Модели живут между перерисовками: их обновляют по месту, а не
-    /// подменяют целиком. Подмена заставляет разметку выбросить и пересоздать
-    /// все строки, а на тысячах узлов это и есть лаг.
-    nodes_model: Option<Rc<VecModel<crate::ServerNode>>>,
+    nodes_model: Option<Rc<NodeRows>>,
     groups_model: Option<Rc<VecModel<crate::NodeGroup>>>,
-    /// Серверы раздела — по ключу раздела (id подписки, у своих — пустая строка).
-    group_models: HashMap<String, Rc<VecModel<crate::ServerNode>>>,
-    /// Где строка узла лежит в раскрытом разделе: ключ раздела и номер строки.
-    /// У свёрнутых разделов строк в модели нет, и записей тут тоже.
-    slots: HashMap<String, (String, usize)>,
+    group_models: HashMap<String, Rc<NodeRows>>,
+}
+
+/// Разметка запрашивает только видимые строки. В модели раздела достаточно
+/// номеров узлов, а текст и локализацию собираем в момент показа.
+#[derive(Default)]
+struct NodeRows {
+    members: Vec<usize>,
+    notify: slint::ModelNotify,
+}
+
+impl Model for NodeRows {
+    type Data = crate::ServerNode;
+
+    fn row_count(&self) -> usize {
+        self.members.len()
+    }
+
+    fn row_data(&self, row: usize) -> Option<Self::Data> {
+        let at = *self.members.get(row)?;
+        VIEW.with(|cell| {
+            let view = cell.borrow();
+            let node = view.nodes.get(at)?;
+            Some(node_row(
+                node,
+                view.latency.get(&node.id).copied().flatten(),
+                view.countries.get(&node.address),
+                view.measuring.contains(&node.id),
+            ))
+        })
+    }
+
+    fn model_tracker(&self) -> &dyn slint::ModelTracker {
+        &self.notify
+    }
 }
 
 thread_local! {
@@ -164,13 +188,9 @@ pub fn render_status(ui: &AppWindow) {
         let connected = matches!(status.state, ConnState::Connected);
         data.set_connected(connected);
         data.set_elevated(status.elevated);
-        data.set_state_text(state_text(status).into());
-        data.set_link(match status.link {
-            Link::Connecting => 0,
-            Link::Switching => 1,
-            Link::Up => 2,
-            Link::Down => 3,
-        });
+        let state = hero(status);
+        data.set_hero(state);
+        data.set_state_text(state_text(state).into());
         // Причина срыва живёт рядом с состоянием: «Ошибка» без объяснения
         // одинаково похожа на нехватку прав, мёртвый сервер и занятый порт.
         data.set_state_detail(status.message.as_str().into());
@@ -193,16 +213,6 @@ pub fn render_status(ui: &AppWindow) {
 /// с непроверенным сервером — всё ещё «Подключение…», после смены сервера —
 /// «Переподключение…», с молчащим — «Сервер не отвечает»: поднятый туннель
 /// сам по себе для пользователя не подключение, а его видимость.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Hero {
-    Disconnected,
-    Connecting,
-    Reconnecting,
-    Connected,
-    Down,
-    Error,
-}
-
 fn hero(status: &Status) -> Hero {
     match status.state {
         ConnState::Disconnected => Hero::Disconnected,
@@ -256,9 +266,9 @@ fn announce(ui: &AppWindow, was: Hero, now: Hero) {
     crate::sys::notify::show(&title, &body);
 }
 
-fn state_text(status: &Status) -> String {
+fn state_text(state: Hero) -> String {
     tr(|l| {
-        match hero(status) {
+        match state {
             Hero::Disconnected => &l.state_disconnected,
             Hero::Connecting => &l.state_connecting,
             Hero::Reconnecting => &l.state_reconnecting,
@@ -322,29 +332,6 @@ pub fn render_traffic(ui: &AppWindow) {
 
 // ------------------------------------------------------------------- узлы
 
-/// Пересобрать `rows` и `index` по текущим узлам.
-fn rebuild_rows(view: &mut View) {
-    let rows: Vec<crate::ServerNode> = view
-        .nodes
-        .iter()
-        .map(|node| {
-            node_row(
-                node,
-                view.latency.get(&node.id).copied().flatten(),
-                view.countries.get(&node.address),
-                view.measuring.contains(&node.id),
-            )
-        })
-        .collect();
-    view.index = view
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(at, node)| (node.id.clone(), at))
-        .collect();
-    view.rows = rows;
-}
-
 /// Привести модель к списку, меняя только отличающиеся строки. Подмена модели
 /// целиком выбрасывает все строки на экране; здесь разметка получает
 /// уведомления лишь о тех, что действительно изменились.
@@ -371,68 +358,52 @@ fn progress_text(view: &View) -> String {
 }
 
 pub fn render_nodes(ui: &AppWindow) {
-    let data = ui.global::<Data>();
-    let (model, fresh, rows, progress) = with(|view| {
-        rebuild_rows(view);
-        let (model, fresh) = match &view.nodes_model {
-            Some(model) => (model.clone(), false),
-            None => {
-                let model = Rc::new(VecModel::default());
-                view.nodes_model = Some(model.clone());
-                (model, true)
-            }
-        };
-        (model, fresh, view.rows.clone(), progress_text(view))
+    let (model, fresh, progress) = with(|view| {
+        view.index = view.nodes.iter().enumerate()
+            .map(|(at, node)| (node.id.clone(), at))
+            .collect();
+        let count = view.nodes.len();
+        let fresh = view.nodes_model.as_ref().is_none_or(|m| m.row_count() != count);
+        if fresh {
+            view.nodes_model = Some(Rc::new(NodeRows {
+                members: (0..count).collect(),
+                ..Default::default()
+            }));
+        }
+        (view.nodes_model.clone().unwrap(), fresh, progress_text(view))
     });
+    let data = ui.global::<Data>();
     if fresh {
-        data.set_nodes(ModelRc::from(model.clone()));
+        data.set_nodes(ModelRc::from(model));
+    } else {
+        model.notify.reset();
     }
-    sync_model(&model, rows);
     data.set_test_progress(progress.into());
     render_groups(ui);
     render_active(ui);
 }
 
-/// Обновить несколько строк, не трогая остальные: приходит пачка замеров, и
-/// пересобирать из-за неё весь список незачем.
+/// Не держим заимствование VIEW во время уведомления: Slint может тут же
+/// запросить новую строку. Номера внутри раздела идут в порядке общего списка.
 fn patch_rows(ui: &AppWindow, ids: &[String]) {
-    type GroupSlot = Option<(Rc<VecModel<crate::ServerNode>>, usize)>;
-    let patched = with(|view| {
-        if view.rows.len() != view.nodes.len() {
-            return None;
-        }
-        let model = view.nodes_model.clone()?;
-        let mut patches: Vec<(usize, crate::ServerNode, GroupSlot)> = Vec::with_capacity(ids.len());
+    let (patches, progress) = with(|view| {
+        let mut patches = Vec::with_capacity(ids.len() * 2);
         for id in ids {
             let Some(&at) = view.index.get(id) else { continue };
-            let node = &view.nodes[at];
-            let row = node_row(
-                node,
-                view.latency.get(&node.id).copied().flatten(),
-                view.countries.get(&node.address),
-                view.measuring.contains(&node.id),
-            );
-            view.rows[at] = row.clone();
-            let group = view.slots.get(id).and_then(|(key, row_at)| {
-                view.group_models.get(key).map(|group| (group.clone(), *row_at))
-            });
-            patches.push((at, row, group));
-        }
-        Some((model, patches, progress_text(view)))
-    });
-    let Some((model, patches, progress)) = patched else {
-        render_nodes(ui);
-        return;
-    };
-    for (at, row, group) in patches {
-        if let Some((group, row_at)) = group {
-            if row_at < group.row_count() {
-                group.set_row_data(row_at, row.clone());
+            if let Some(model) = &view.nodes_model {
+                patches.push((model.clone(), at));
+            }
+            let key = view.nodes[at].subscription_id.as_deref().unwrap_or("");
+            if let Some(group) = view.group_models.get(key).or_else(|| view.group_models.get("")) {
+                if let Ok(row) = group.members.binary_search(&at) {
+                    patches.push((group.clone(), row));
+                }
             }
         }
-        if at < model.row_count() {
-            model.set_row_data(at, row);
-        }
+        (patches, progress_text(view))
+    });
+    for (model, row) in patches {
+        model.notify.row_changed(row);
     }
     ui.global::<Data>().set_test_progress(progress.into());
     render_active(ui);
@@ -455,11 +426,7 @@ struct Section {
 /// отодвигать ими подписки незачем. Узел, чья подписка уже удалена, тоже
 /// считается своим — иначе он пропал бы с экрана, оставшись в списке.
 pub fn render_groups(ui: &AppWindow) {
-    type Job = (Rc<VecModel<crate::ServerNode>>, Vec<crate::ServerNode>);
-    let (groups_model, fresh, sections, jobs): (_, _, Vec<Section>, Vec<Job>) = with(|view| {
-        if view.rows.len() != view.nodes.len() {
-            rebuild_rows(view);
-        }
+    let (groups_model, fresh, groups, refresh) = with(|view| {
         let known: std::collections::HashSet<&str> =
             view.subs.iter().map(|sub| sub.id.as_str()).collect();
         // Функцией, а не замыканием: время жизни ответа привязано к узлу, а
@@ -511,57 +478,33 @@ pub fn render_groups(ui: &AppWindow) {
             });
         }
 
-        // Модели разделов заводятся по требованию и выбрасываются вместе с
-        // разделом. Рядом пишется, где в них лежит каждая строка: по этому
-        // замер одного узла находит свою строку без поиска.
-        view.slots.clear();
-        let mut jobs: Vec<Job> = Vec::with_capacity(sections.len());
-        for section in &sections {
-            let model = view
-                .group_models
-                .entry(section.key.clone())
-                .or_insert_with(|| Rc::new(VecModel::default()))
-                .clone();
-            let rows: Vec<crate::ServerNode> = if section.expanded {
-                section.members.iter().map(|&at| view.rows[at].clone()).collect()
-            } else {
-                Vec::new()
-            };
-            if section.expanded {
-                for (row_at, &at) in section.members.iter().enumerate() {
-                    let id = view.nodes[at].id.clone();
-                    view.slots.insert(id, (section.key.clone(), row_at));
-                }
-            }
-            jobs.push((model, rows));
-        }
         view.group_models
             .retain(|key, _| sections.iter().any(|section| &section.key == key));
 
+        let mut refresh = Vec::new();
+        let groups = sections.into_iter().map(|section| {
+            let members = if section.expanded { section.members } else { Vec::new() };
+            let model = view.group_models.entry(section.key).or_default();
+            if model.members != members {
+                *model = Rc::new(NodeRows { members, ..Default::default() });
+            } else if !members.is_empty() {
+                refresh.push(model.clone());
+            }
+            crate::NodeGroup {
+                sub: section.sub,
+                expanded: section.expanded,
+                nodes: ModelRc::from(model.clone()),
+            }
+        }).collect();
+
         let fresh = view.groups_model.is_none();
-        let groups_model = view
-            .groups_model
-            .get_or_insert_with(|| Rc::new(VecModel::<crate::NodeGroup>::default()))
-            .clone();
-        (groups_model, fresh, sections, jobs)
+        let groups_model = view.groups_model.get_or_insert_with(Default::default).clone();
+        (groups_model, fresh, groups, refresh)
     });
 
-    // Сперва строки, потом разделы: раскрытый раздел не должен успеть
-    // показать пустой список.
-    let mut models = Vec::with_capacity(jobs.len());
-    for (model, rows) in jobs {
-        sync_model(&model, rows);
-        models.push(model);
+    for model in refresh {
+        model.notify.reset();
     }
-    let groups: Vec<crate::NodeGroup> = sections
-        .into_iter()
-        .zip(models)
-        .map(|(section, model)| crate::NodeGroup {
-            sub: section.sub,
-            expanded: section.expanded,
-            nodes: ModelRc::from(model),
-        })
-        .collect();
     if fresh {
         ui.global::<Data>().set_groups(ModelRc::from(groups_model.clone()));
     }
@@ -994,4 +937,43 @@ pub fn dismiss_toast(ui: &AppWindow, id: i32) {
             rows.remove(at);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtual_rows_follow_group_indices_and_live_updates() {
+        let rows = NodeRows { members: vec![1], ..Default::default() };
+        with(|v| {
+            v.nodes = Arc::new(vec![
+                ServerNode::default(),
+                ServerNode {
+                    id: "b".into(),
+                    address: "b.example".into(),
+                    name: "B".into(),
+                    ..Default::default()
+                },
+            ]);
+            v.measuring.insert("b".into());
+        });
+        assert_eq!(rows.row_count(), 1);
+        assert_eq!(rows.row_data(0).unwrap().tier, "busy");
+        assert!(rows.row_data(1).is_none());
+        with(|v| {
+            v.measuring.clear();
+            v.latency.insert("b".into(), Some(42));
+            v.countries = Arc::new(HashMap::from([(
+                "b.example".into(),
+                Country { code: "NL".into(), ..Default::default() },
+            )]));
+        });
+        let row = rows.row_data(0).unwrap();
+        assert_eq!(row.name, "B");
+        assert_eq!(row.country, "NL");
+        assert_eq!(row.tier, "good");
+        with(|v| *v = View::default());
+        assert!(rows.row_data(0).is_none());
+    }
 }

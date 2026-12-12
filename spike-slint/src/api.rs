@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -44,7 +45,8 @@ pub const ORPHAN_CORE: &str = "ORPHAN_CORE";
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub settings: Settings,
-    pub nodes: Vec<ServerNode>,
+    pub nodes: Arc<Vec<ServerNode>>,
+    pub countries: Arc<HashMap<String, geoip::Country>>,
     pub subscriptions: Vec<Subscription>,
     pub split: SplitConfig,
     pub status: Status,
@@ -150,20 +152,19 @@ async fn await_control_plane(app: &AppHandle, api: &ClashApi) -> std::result::Re
 /// sing-box with the layer dropped — classic VLESS is what that server speaks.
 /// The demotion is keyed to the exact `encryption` value that failed, so a
 /// refreshed link with a new value goes back to Xray and is probed again.
-fn effective_nodes(state: &AppState) -> Vec<ServerNode> {
+fn effective_nodes(state: &AppState, ids: &[String]) -> Vec<ServerNode> {
     let overrides = state.engine_overrides.read();
-    state
-        .nodes
-        .read()
-        .iter()
-        .cloned()
-        .map(|mut node| {
-            if overrides.get(&node.id) == Some(&node.encryption) {
-                node.encryption = "none".into();
-            }
-            node
-        })
-        .collect()
+    let nodes = state.nodes.read();
+    let count = if ids.is_empty() { nodes.len() } else { ids.len().min(nodes.len()) };
+    let mut selected = Vec::with_capacity(count);
+    for node in nodes.iter().filter(|n| ids.is_empty() || ids.contains(&n.id)) {
+        let mut node = node.clone();
+        if overrides.get(&node.id) == Some(&node.encryption) {
+            node.encryption = "none".into();
+        }
+        selected.push(node);
+    }
+    selected
 }
 
 /// Whether the core is the sing-box-lx build, the one that reads AmneziaWG.
@@ -186,8 +187,8 @@ const AWG_CORE_MISSING: &str = "AmneziaWG на Android пока не подде�
 /// Upstream sing-box — and Android's libbox — refuses AmneziaWG fields along
 /// with the whole document, so on such a core those nodes stay out and every
 /// other server still connects. Only a list of nothing else is an error.
-fn nodes_for_core(state: &AppState) -> Result<Vec<ServerNode>> {
-    let mut nodes = effective_nodes(state);
+fn nodes_for_core(state: &AppState, ids: &[String]) -> Result<Vec<ServerNode>> {
+    let mut nodes = effective_nodes(state, ids);
     {
         let rejected = state.xray_rejected.read();
         nodes.retain(|n| !rejected.contains(&n.id));
@@ -263,18 +264,13 @@ fn start_xray_if_needed(app: &AppHandle) -> Result<HashMap<String, u16>> {
         return Ok(HashMap::new());
     }
 
-    let (mut nodes, log_level) = {
-        let mut nodes = effective_nodes(&state);
+    let (manual, log_level) = {
         let settings = state.settings.read();
-        // В ручном режиме (без автобалансировщика) поднимаем Xray только для
-        // выбранного узла, а не для сотен неиспользуемых серверов из списка.
-        if settings.balancer == Balancer::Manual {
-            let active = state.resolve_active_id();
-            nodes.retain(|n| n.id == active);
-        }
-        let level = settings.log_level.clone();
-        (nodes, level)
+        (settings.balancer == Balancer::Manual, settings.log_level.clone())
     };
+    // В ручном режиме копируем для Xray только выбранный узел.
+    let active = manual.then(|| state.resolve_active_id());
+    let mut nodes = effective_nodes(state, active.as_slice());
 
     state.xray_rejected.write().clear();
     let config_path = state.paths.xray_config.clone();
@@ -292,7 +288,7 @@ fn start_xray_if_needed(app: &AppHandle) -> Result<HashMap<String, u16>> {
             state.xray_ports.write().clear();
             return Ok(HashMap::new());
         };
-        std::fs::write(&config_path, serde_json::to_vec_pretty(&built.json)?)?;
+        crate::store::write_json(&config_path, &built.json)?;
 
         let checked = state
             .xray
@@ -392,8 +388,8 @@ fn build_and_write(
     state: &AppState,
     xray_ports: &HashMap<String, u16>,
     rule_sets: &HashSet<String>,
-) -> Result<Value> {
-    let nodes = nodes_for_core(state)?;
+) -> Result<()> {
+    let nodes = nodes_for_core(state, &[])?;
     let settings = state.settings.read().clone();
     let split = state.split.read().clone();
     let active_id = state.resolve_active_id();
@@ -423,8 +419,7 @@ fn build_and_write(
         aura_native,
     )?;
 
-    *state.tags.write() = built.tags.iter().cloned().collect();
-    *state.candidates.write() = built.candidates.clone();
+    drop(nodes);
 
     // Замерочный вход — только у sing-box: Aura мерит тёплым соединением сама.
     let mut json = built.json;
@@ -438,11 +433,12 @@ fn build_and_write(
             access = Some(granted);
         }
     }
+    *state.tags.write() = built.tags.into_iter().collect();
+    *state.candidates.write() = built.candidates;
     *state.probe.write() = access;
 
     std::fs::create_dir_all(&state.paths.work_dir)?;
-    std::fs::write(&state.paths.config_file, serde_json::to_vec_pretty(&json)?)?;
-    Ok(json)
+    crate::store::write_json(&state.paths.config_file, &json)
 }
 
 /// Sample the counters once a second and turn them into a rate.
@@ -1180,6 +1176,7 @@ pub async fn get_snapshot(app: AppHandle) -> Result<Snapshot> {
     let snapshot = Snapshot {
         settings: state.settings.read().clone(),
         nodes: state.nodes.read().clone(),
+        countries: state.countries.read().clone(),
         subscriptions: state.subs.read().clone(),
         split: state.split.read().clone(),
         status: state.status.read().clone(),
@@ -1842,7 +1839,7 @@ pub async fn add_links(app: AppHandle, text: String) -> Result<ImportReport> {
 
     {
         let state = app.state();
-        let mut nodes = state.nodes.write();
+        let mut nodes = state.edit_nodes();
         let existing: Vec<String> = nodes.iter().map(|n| n.fingerprint_key()).collect();
 
         for node in fresh {
@@ -1985,7 +1982,7 @@ fn apply_warp_account(node: &mut ServerNode, account: &WarpAccount) {
 /// Point every WARP node at the given account. Called after a re-registration,
 /// so nodes carrying the retired keys do not quietly stop passing traffic.
 fn rekey_warp_nodes(state: &AppState, account: &WarpAccount) -> bool {
-    let mut nodes = state.nodes.write();
+    let mut nodes = state.edit_nodes();
     let mut touched = false;
     for node in nodes.iter_mut().filter(|n| n.protocol == Protocol::Wireguard) {
         apply_warp_account(node, account);
@@ -2043,7 +2040,7 @@ pub async fn add_warp_node(app: AppHandle) -> Result<()> {
         let state = app.state();
         if !rekey_warp_nodes(&state, &account) {
             let node = account.to_node(uuid::Uuid::new_v4().to_string(), "WARP".into());
-            state.nodes.write().push(node);
+            state.edit_nodes().push(node);
         }
         state.save_nodes()?;
     }
@@ -2157,7 +2154,7 @@ pub async fn reorder_sub(app: AppHandle, id: String, to: i32) -> Result<()> {
     };
     pin_active(state)?;
     {
-        let mut nodes = state.nodes.write();
+        let mut nodes = state.edit_nodes();
         reflow_nodes_by_subs(&mut nodes, &order);
     }
     state.save_subs()?;
@@ -2188,11 +2185,15 @@ fn move_within_group(nodes: &mut [ServerNode], id: &str, to: i32) -> bool {
         return false;
     }
 
-    let mut order: Vec<ServerNode> = slots.iter().map(|&index| nodes[index].clone()).collect();
-    let node = order.remove(from);
-    order.insert(to, node);
-    for (slot, node) in slots.iter().zip(order) {
-        nodes[*slot] = node;
+    // Переставляем только узлы своей группы, не копируя их параметры.
+    if from < to {
+        for pair in slots[from..=to].windows(2) {
+            nodes.swap(pair[0], pair[1]);
+        }
+    } else {
+        for pair in slots[to..=from].windows(2).rev() {
+            nodes.swap(pair[0], pair[1]);
+        }
     }
     true
 }
@@ -2202,7 +2203,7 @@ pub async fn reorder_node(app: AppHandle, id: String, to: i32) -> Result<()> {
     {
         let state = app.state();
         pin_active(state)?;
-        let mut nodes = state.nodes.write();
+        let mut nodes = state.edit_nodes();
         if !move_within_group(&mut nodes, &id, to) {
             return Ok(());
         }
@@ -2216,7 +2217,7 @@ pub async fn reorder_node(app: AppHandle, id: String, to: i32) -> Result<()> {
 pub async fn delete_server(app: AppHandle, id: String) -> Result<()> {
     {
         let state = app.state();
-        state.nodes.write().retain(|n| n.id != id);
+        state.edit_nodes().retain(|n| n.id != id);
         state.latency.write().remove(&id);
         state.save_nodes()?;
         state.save_ui()?;
@@ -2228,7 +2229,7 @@ pub async fn delete_server(app: AppHandle, id: String) -> Result<()> {
 pub async fn update_server(app: AppHandle, node: ServerNode) -> Result<()> {
     {
         let state = app.state();
-        let mut nodes = state.nodes.write();
+        let mut nodes = state.edit_nodes();
         let Some(slot) = nodes.iter_mut().find(|n| n.id == node.id) else {
             return Err(AppError::msg("сервер не найден"));
         };
@@ -2279,17 +2280,11 @@ pub async fn refresh_countries(app: &AppHandle) {
 }
 
 pub async fn refresh_countries_via(app: &AppHandle, proxy: Option<&str>) {
-    // Уже закэшированное отдаём сразу, не дожидаясь сети для новых адресов.
-    let cached = app.state().countries.read().clone();
-    if !cached.is_empty() {
-        app.emit(Event::Countries(cached));
-    }
-    let outcome = geoip::resolve_nodes_via(app.state(), proxy).await;
-    if let Some(err) = outcome.error {
-        log_line(app, "warn", err);
-    }
-    if !outcome.countries.is_empty() {
-        app.emit(Event::Countries(outcome.countries));
+    // Кэш уже передан в начальном снимке. Обновляем экран только при изменениях.
+    match geoip::resolve_nodes_via(app.state(), proxy).await {
+        Ok(Some(countries)) => app.emit(Event::Countries(countries)),
+        Ok(None) => {}
+        Err(err) => log_line(app, "warn", err.to_string()),
     }
 }
 
@@ -2457,9 +2452,9 @@ pub async fn refresh_subscription(app: AppHandle, id: String) -> Result<ImportRe
 
     {
         let state = app.state();
-        let mut nodes = state.nodes.write();
-
-        *nodes = merge_subscription_nodes(nodes.drain(..).collect(), report.nodes, &id);
+        let mut nodes = state.edit_nodes();
+        *nodes = merge_subscription_nodes(std::mem::take(&mut *nodes), report.nodes, &id);
+        nodes.shrink_to_fit();
         drop(nodes);
 
         let mut subs = state.subs.write();
@@ -2647,8 +2642,7 @@ pub async fn delete_subscription(app: AppHandle, id: String) -> Result<()> {
         let state = app.state();
         state.subs.write().retain(|s| s.id != id);
         state
-            .nodes
-            .write()
+            .edit_nodes()
             .retain(|n| n.subscription_id.as_deref() != Some(id.as_str()));
         state.save_subs()?;
         state.save_nodes()?;
@@ -2713,6 +2707,31 @@ fn free_port() -> Option<u16> {
 /// домашнего роутера.
 const PROBE_PARALLEL: usize = 64;
 
+/// Создаём HTTP-задачи по мере освобождения мест. Иначе при большой подписке
+/// тысячи задач с клиентом и буферами просто ждут семафора.
+async fn collect_delays<F>(
+    mut jobs: impl Iterator<Item = F>,
+    tx: &tokio::sync::mpsc::UnboundedSender<(String, Option<u32>)>,
+) -> HashMap<String, Option<u32>>
+where
+    F: std::future::Future<Output = (String, Option<u32>)> + Send + 'static,
+{
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut results = HashMap::new();
+    loop {
+        while tasks.len() < PROBE_PARALLEL {
+            let Some(job) = jobs.next() else { break };
+            tasks.spawn(job);
+        }
+        let Some(result) = tasks.join_next().await else { break };
+        if let Ok((id, value)) = result {
+            let _ = tx.send((id.clone(), value));
+            results.insert(id, value);
+        }
+    }
+    results
+}
+
 /// Задержки, измеренные собственным ядром, поднятым на время замера.
 ///
 /// Рукопожатием TCP это не меряется, и дело не только в Hysteria2 с TUIC, у
@@ -2734,15 +2753,12 @@ async fn probe_delays(
         let state = app.state();
         // Один узел, который ядро не примет, сорвал бы замер для всех. Замер
         // всегда ведёт sing-box, поэтому Veil в него не попадает и при Aura.
-        let mut nodes = nodes_for_core(state).ok()?;
+        let mut nodes = nodes_for_core(state, ids).ok()?;
         nodes.retain(|n| !n.needs_aura());
         // Просят один-два узла — ядро поднимается только с ними: на пуле в
         // тысячи серверов конфиг целиком — секунды старта и сотни мегабайт ради
         // одной строки. Активный узел в конфиге не нужен: build() без него
         // берёт первый.
-        if !ids.is_empty() {
-            nodes.retain(|n| ids.contains(&n.id));
-        }
         if nodes.is_empty() {
             return None;
         }
@@ -2784,17 +2800,19 @@ async fn probe_delays(
     })
     .ok()?;
 
-    // Замер по тёплому соединению (core/probe.rs): тот же вход, что и у рабочего
-    // ядра, только здесь он есть всегда — замерщик всегда sing-box.
+    // Списка тегов достаточно до конца замера. Освобождаем узлы и весь
+    // JSON до старта временного процесса, а не в конце многоминутного обхода.
+    drop(nodes);
     let access = probe::ProbeAccess::new(free_port()?);
-    let all_tags: Vec<String> = built.tags.iter().map(|(_, tag)| tag.clone()).collect();
-    probe::install(&mut built.json, &all_tags, &access);
-
     let config_path = work_dir.join("probe.json");
-    let work_dir_cache = cache_path.clone();
-    std::fs::create_dir_all(&work_dir).ok()?;
-    std::fs::write(&config_path, serde_json::to_vec(&built.json).ok()?).ok()?;
-
+    {
+        let tags: Vec<String> = built.tags.iter().map(|(_, tag)| tag.clone()).collect();
+        probe::install(&mut built.json, &tags, &access);
+        std::fs::create_dir_all(&work_dir).ok()?;
+        crate::store::write_json(&config_path, &built.json).ok()?;
+    }
+    drop(built.json);
+    drop(built.candidates);
     let mut core = CoreSupervisor::new(Engine::SingBox, exe, work_dir);
     if core.start(&config_path, |_| {}).is_err() {
         let _ = std::fs::remove_file(&config_path);
@@ -2804,37 +2822,18 @@ async fn probe_delays(
     let api = ClashApi::new(probe.clash_port, &secret).with_probe(Some(access));
     let mut measured = HashMap::new();
     if api.wait_ready(Duration::from_secs(10)).await.is_ok() {
-        let tags: HashMap<String, String> = built.tags.into_iter().collect();
-        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(PROBE_PARALLEL));
-        let mut tasks = Vec::new();
-        for node in &nodes {
-            if !ids.is_empty() && !ids.contains(&node.id) {
-                continue;
-            }
-            let Some(tag) = tags.get(&node.id).cloned() else {
-                continue;
-            };
-            let (api, url, id) = (api.clone(), probe.latency_url.clone(), node.id.clone());
-            let tx = tx.clone();
-            let gate = gate.clone();
-            tasks.push(tokio::spawn(async move {
-                let _permit = gate.acquire_owned().await;
+        let jobs = built.tags.into_iter().map(|(id, tag)| {
+            let (api, url) = (api.clone(), probe.latency_url.clone());
+            async move {
                 let value = api.delay(&tag, &url, 5000).await.unwrap_or(None);
-                // Каждое измерение уходит на экран сразу, не дожидаясь соседей.
-                let _ = tx.send((id.clone(), value));
                 (id, value)
-            }));
-        }
-        for task in tasks {
-            if let Ok((id, value)) = task.await {
-                measured.insert(id, value);
             }
-        }
+        });
+        measured = collect_delays(jobs, tx).await;
     }
-
     core.stop();
     let _ = std::fs::remove_file(&config_path);
-    let _ = std::fs::remove_file(work_dir_cache);
+    let _ = std::fs::remove_file(cache_path);
     (!measured.is_empty()).then_some(measured)
 }
 
@@ -2919,55 +2918,34 @@ pub async fn test_latency(app: AppHandle, ids: Vec<String>) -> Result<HashMap<St
     #[cfg(target_os = "android")]
     let probed: Option<HashMap<String, Option<u32>>> = None;
 
-    // Probe concurrently; a serial sweep over 40 nodes would take a minute.
-    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(PROBE_PARALLEL));
-    let mut tasks = Vec::new();
-    for (id, host, port) in targets {
-        let api = api.clone();
-        let tag = tags.get(&id).cloned();
-        let url = url.clone();
-        let ready = probed.as_ref().and_then(|values| values.get(&id).copied());
-        let tx = tx.clone();
-        let gate = gate.clone();
-        tasks.push(tokio::spawn(async move {
-            // Ядро-замерщик уже ответило за этот узел — и уже показало.
-            if let Some(value) = ready {
-                return (id, value);
+    // Ядро-замерщик уже опубликовало свои результаты. Проверяем только
+    // оставшиеся узлы, не создавая для остальных даже коротких задач.
+    let mut results = probed.unwrap_or_default();
+    let jobs = targets
+        .into_iter()
+        .filter(|(id, _, _)| !results.contains_key(id))
+        .map(|(id, host, port)| {
+            let api = api.clone();
+            let tag = tags.get(&id).cloned();
+            let url = url.clone();
+            async move {
+                let value = match (api, tag) {
+                    (Some(api), Some(tag)) => api.delay(&tag, &url, 5000).await.unwrap_or(None),
+                    // При поднятом туннеле локальное TCP-рукопожатие покажет
+                    // задержку до адаптера, если узла в конфиге пока нет.
+                    (Some(_), None) => None,
+                    _ => ping(&host, port, Duration::from_secs(5)).await,
+                };
+                (id, value)
             }
-            let _permit = gate.acquire_owned().await;
-            let value = match (api, tag) {
-                (Some(api), Some(tag)) => api.delay(&tag, &url, 5000).await.unwrap_or(None),
-                // Ядро поднято, но этого узла в его конфиге нет — список
-                // сменился уже после подключения. Мерить самим нечем: в режиме
-                // TUN рукопожатие TCP принимает сам туннель, у себя в памяти, и
-                // до любого сервера мира получается честные с виду 1–10 мс.
-                (Some(_), None) => None,
-                _ => ping(&host, port, Duration::from_secs(5)).await,
-            };
-            let _ = tx.send((id.clone(), value));
-            (id, value)
-        }));
-    }
-
-    let mut results = HashMap::new();
-    for task in tasks {
-        if let Ok((id, value)) = task.await {
-            results.insert(id, value);
-        }
-    }
-
+        });
+    let extra = collect_delays(jobs, &tx).await;
+    results.extend(extra);
     // Отправщик доживает до последней пачки и только потом закрывается.
     drop(tx);
     let _ = publisher.await;
 
-    {
-        let state = app.state();
-        let mut latency = state.latency.write();
-        for (id, value) in &results {
-            latency.insert(id.clone(), *value);
-        }
-        let _ = app.emit(Event::Latency(latency.clone()));
-    }
+    // Последняя пачка уже записана и отправлена в UI через spawn_publisher.
     // Узлы, за которые никто не отчитался (ядро-замерщик их пропустило),
     // не должны остаться дышащими навсегда.
     let _ = app.emit(Event::Measuring(HashSet::new()));
@@ -2993,7 +2971,7 @@ pub async fn clear_logs(app: AppHandle) -> Result<()> {
 /// Render the document that *would* be used, for inspection and bug reports.
 pub async fn preview_config(app: AppHandle) -> Result<String> {
     let state = app.state();
-    let nodes = nodes_for_core(state)?;
+    let nodes = nodes_for_core(state, &[])?;
     let settings = state.settings.read().clone();
     let split = state.split.read().clone();
     let active_id = state.resolve_active_id();
@@ -3437,6 +3415,30 @@ mod tests {
     };
     use serde_json::json;
 
+    #[tokio::test]
+    async fn latency_batches_publish_once_and_limit_pending_work() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let pending = Arc::new(AtomicUsize::new(0));
+        let count = super::PROBE_PARALLEL * 3 + 1;
+        let jobs = (0..count).map(|i| {
+            let pending = pending.clone();
+            assert!(pending.fetch_add(1, Ordering::SeqCst) < super::PROBE_PARALLEL);
+            async move {
+                tokio::task::yield_now().await;
+                pending.fetch_sub(1, Ordering::SeqCst);
+                (i.to_string(), (i % 2 == 0).then_some(i as u32))
+            }
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut results = super::collect_delays(jobs, &tx).await;
+        assert_eq!(results.len(), count);
+        while let Ok((id, value)) = rx.try_recv() {
+            assert_eq!(results.remove(&id), Some(value));
+        }
+        assert!(results.is_empty());
+    }
+
     #[test]
     fn subscription_urls_are_split_from_node_links() {
         let text = "vless://uuid@host:443?type=tcp#node\n  https://panel.example:2096/subs/token  \nмусор\nhttp://plain.example/sub";
@@ -3644,15 +3646,17 @@ mod tests {
         let dir = std::env::temp_dir().join("aurora-pin-active-slint");
         let _ = std::fs::remove_dir_all(&dir);
         let state = crate::state::AppState::new(dir.clone(), "sing-box".into(), None).unwrap();
-        *state.nodes.write() = vec![
+        *state.edit_nodes() = vec![
             sub_node("A", "a", "a.example", Some("s1")),
             sub_node("B", "b", "b.example", Some("s2")),
         ];
         *state.active_id.write() = "исчезнувший".into();
 
+        let previous = state.nodes.read().clone();
         pin_active(&state).unwrap();
-        reflow_nodes_by_subs(&mut state.nodes.write(), &["s2".to_string(), "s1".to_string()]);
+        reflow_nodes_by_subs(&mut state.edit_nodes(), &["s2".to_string(), "s1".to_string()]);
 
+        assert_eq!(names(&previous), vec!["A", "B"]);
         assert_eq!(names(&state.nodes.read()), vec!["B", "A"]);
         assert_eq!(state.resolve_active_id(), "a");
         // И после перезапуска: выбор лежит на диске.

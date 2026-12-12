@@ -3,6 +3,7 @@
 //! Writes go through a temporary file and a rename so a crash mid-save can never
 //! leave a truncated server list behind.
 
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
@@ -12,6 +13,14 @@ use crate::error::Result;
 
 pub struct Store {
     dir: PathBuf,
+}
+
+/// Пишем JSON порциями, не выделяя ещё один буфер размером со всю подписку.
+pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    let mut writer = BufWriter::new(std::fs::File::create(path)?);
+    serde_json::to_writer_pretty(&mut writer, value)?;
+    writer.flush()?;
+    Ok(())
 }
 
 impl Store {
@@ -52,7 +61,7 @@ impl Store {
     pub fn save<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
         let final_path = self.path(name);
         let tmp_path = final_path.with_extension("json.tmp");
-        std::fs::write(&tmp_path, serde_json::to_vec_pretty(value)?)?;
+        write_json(&tmp_path, value)?;
         std::fs::rename(&tmp_path, &final_path)?;
         Ok(())
     }
