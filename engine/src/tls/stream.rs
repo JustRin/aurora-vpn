@@ -698,7 +698,7 @@ fn reality_rejected(cfg: &TlsConfig, post_quantum: bool, landed: bool) -> io::Er
         // Не закрепляем post_quantum до успешного повтора: иначе разовый алерт или
         // captive-portal на Wi-Fi навсегда переключил бы узел на 2-сегментный
         // ClientHello (X25519MLKEM768), второй сегмент которого режет ТСПУ.
-        return io::Error::other(Retry::RealityWantsPostQuantum);
+        return io::Error::other(Retry::RealityWithPostQuantum);
     }
     invalid("reality: сервер не подтвердил себя (неверный public_key или short_id?)")
 }

@@ -23,8 +23,7 @@ pub use stream::{handshake, Tls13Stream};
 pub struct RealityConfig {
     pub public_key: [u8; 32],
     pub short_id: [u8; 8],
-    /// Сервер уже отверг короткий hello — дальше все соединения узла идут с
-    /// ключом ML-KEM. Один флаг на узел, как `postQuantum` в патче aurora.2.
+    /// Повтор с ML-KEM уже прошёл проверку REALITY. Один флаг на узел.
     pub post_quantum: Arc<AtomicBool>,
 }
 
@@ -46,8 +45,8 @@ pub struct TlsConfig {
 /// Исходы рукопожатия, которые лечатся новым дозвоном.
 #[derive(Debug)]
 pub enum Retry {
-    /// REALITY-сервер не признал нас и отдал соединение своей маске.
-    RealityWantsPostQuantum,
+    /// REALITY не подтверждён после короткого ClientHello. Пробуем ML-KEM.
+    RealityWithPostQuantum,
     /// Сервер ответил без TLS 1.3 — нужен rustls.
     NeedTls12,
     /// Сервер выбрал объявленную без ключа PQ-группу и просит HRR.
@@ -57,7 +56,7 @@ pub enum Retry {
 impl fmt::Display for Retry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Retry::RealityWantsPostQuantum => f.write_str("reality: сервер отверг короткий hello"),
+            Retry::RealityWithPostQuantum => f.write_str("reality: короткий ClientHello не прошёл проверку"),
             Retry::NeedTls12 => f.write_str("сервер не поддерживает TLS 1.3"),
             Retry::HelloRetry => f.write_str("сервер запросил HelloRetryRequest"),
         }

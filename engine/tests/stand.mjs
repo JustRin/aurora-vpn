@@ -573,19 +573,39 @@ for (const [name, ok] of apiChecks) {
   if (!ok) failed++;
 }
 
-// Неверный ключ REALITY не должен зацикливаться на повторных дозвонах.
-{
-  const wrong = { ...nodes[0], tag: "wrong-key", tls: { ...nodes[0].tls, reality: { enabled: true, public_key: realityKeys().pub, short_id: "abcd1234" } } };
-  writeFileSync(path.join(dir, "wrong.json"), JSON.stringify(clientConfig([wrong], 39052, 39053, "wrong-key")));
-  const e = start(ENGINE, ["run", "-c", "wrong.json", "-D", dir], "wrong");
-  await waitPort(39053);
-  const t0 = Date.now();
-  const delay = await api(39053, "GET", `/proxies/wrong-key/delay?timeout=5000&url=${encodeURIComponent(`http://${TARGET}/generate_204`)}`);
-  const quick = Date.now() - t0 < 4500;
-  const ok = delay.status !== 200 && quick;
-  console.log(`${ok ? "ok " : "FAIL"} неверный ключ REALITY: честный отказ за ${Date.now() - t0} мс (${delay.json.message ?? ""})`);
-  if (!ok) failed++;
+// Неверный ключ вызывает ровно одну пробу с ML-KEM. В обычном журнале
+// она не видна, а итоговая ошибка проверки REALITY остаётся в ответе API.
+const wrongKey = realityKeys().pub;
+const wrongNodes = outbounds(keys)
+  .filter((node) => ["vless-reality", "vless-reality-vision-chrome"].includes(node.tag))
+  .map((node) => ({
+    ...node,
+    tls: { ...node.tls, reality: { ...node.tls.reality, public_key: wrongKey } },
+  }));
+for (const [level, port] of [["info", 39053], ["debug", 39055]]) {
+  const cfg = clientConfig(wrongNodes, port - 1, port, wrongNodes[0].tag);
+  cfg.log.level = level;
+  const file = `wrong-${level}.json`;
+  writeFileSync(path.join(dir, file), JSON.stringify(cfg));
+  const e = start(ENGINE, ["run", "-c", file, "-D", dir], `wrong-${level}`);
+  if (!(await waitPort(port))) throw new Error(e.lines.join("\n"));
+  for (const { tag } of wrongNodes) {
+    const t0 = Date.now();
+    const url = encodeURIComponent(`http://${TARGET}/generate_204`);
+    const delay = await api(port, "GET", `/proxies/${tag}/delay?timeout=5000&url=${url}`);
+    const elapsed = Date.now() - t0;
+    const ok = delay.status !== 200 && elapsed < 4500 && delay.json?.message?.includes("reality:");
+    console.log(`${ok ? "ok " : "FAIL"} ${level} ${tag}: неверный ключ, отказ за ${elapsed} мс (${delay.json?.message})`);
+    if (!ok) failed++;
+  }
+  const closed = new Promise((resolve) => e.once("close", resolve));
   e.kill();
+  await closed;
+  const retries = e.lines.filter((l) => l.includes("X25519MLKEM768"));
+  const expected = level === "debug" ? wrongNodes.length : 0;
+  const ok = retries.length === expected && retries.every((l) => l.includes("DEBUG tls:"));
+  console.log(`${ok ? "ok " : "FAIL"} ${level}: записей о повторе REALITY — ${retries.length}, ожидалось ${expected}`);
+  if (!ok) failed++;
 }
 
 const warned = engine.lines.filter((l) => /WARN|ERROR|panic/i.test(l));

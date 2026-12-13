@@ -172,43 +172,41 @@ impl Upstream {
         next
     }
 
-    /// TLS-слой с повторным дозвоном по двум известным поводам: отказ короткому
-    /// hello у REALITY и сервер без TLS 1.3.
+    /// У обычного TLS и Vision одна политика повтора REALITY. Отказ мог
+    /// быть вызван и неверным ключом, поэтому это лишь проба другого ClientHello.
+    async fn handshake_tls13(&self, cfg: &TlsConfig) -> io::Result<Tls13Stream> {
+        match tls::handshake(self.tcp().await?, cfg).await {
+            Err(e) if matches!(retry_reason(&e), Some(Retry::RealityWithPostQuantum)) => {
+                crate::debug!("tls", "{}: REALITY не подтверждён, повторяю с X25519MLKEM768", self.server);
+                let retry = Self::with_reality_pq(cfg);
+                let stream = tls::handshake(self.tcp().await?, &retry).await?;
+                if let Some(r) = &cfg.reality {
+                    r.post_quantum.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(stream)
+            }
+            result => result,
+        }
+    }
+
     async fn tls_layer(&self, cfg: &TlsConfig) -> io::Result<BoxStream> {
         use std::sync::atomic::Ordering;
-        let mut attempt = 0;
         loop {
             let owned;
-            let eff = if attempt > 0 {
-                owned = Self::with_reality_pq(cfg);
-                &owned
-            } else if cfg.pq_advertise && self.pq_rejected.load(Ordering::Relaxed) {
+            let eff = if cfg.pq_advertise && self.pq_rejected.load(Ordering::Relaxed) {
                 owned = TlsConfig { pq_advertise: false, ..cfg.clone() };
                 &owned
             } else {
                 cfg
             };
-            let tcp = self.tcp().await?;
-            match tls::handshake(tcp, eff).await {
-                Ok(stream) => {
-                    if attempt > 0 {
-                        if let Some(r) = &cfg.reality {
-                            r.post_quantum.store(true, Ordering::Relaxed);
-                        }
-                    }
-                    return Ok(Box::new(stream));
-                }
+            match self.handshake_tls13(eff).await {
+                Ok(stream) => return Ok(Box::new(stream)),
                 Err(e) => match retry_reason(&e) {
-                    Some(Retry::RealityWantsPostQuantum) if attempt == 0 => {
-                        crate::info!("tls", "{}: сервер требует X25519MLKEM768, повторяю с длинным hello", self.server);
-                        attempt += 1;
-                    }
                     Some(Retry::NeedTls12) if cfg.reality.is_none() => {
-                        let tcp = self.tcp().await?;
-                        return tls::connect_rustls(tcp, cfg).await;
+                        return tls::connect_rustls(self.tcp().await?, cfg).await;
                     }
-                    Some(Retry::HelloRetry) if cfg.pq_advertise => {
-                        crate::info!("tls", "{}: сервер просит HRR на PQ-группу — дальше без неё (в Caddy нужен `curves x25519`)", self.server);
+                    Some(Retry::HelloRetry) if eff.pq_advertise => {
+                        crate::debug!("tls", "{}: получен HelloRetryRequest, повторяю без PQ-группы", self.server);
                         self.pq_rejected.store(true, Ordering::Relaxed);
                     }
                     _ => return Err(e),
@@ -252,36 +250,8 @@ impl Upstream {
 
     /// Для Vision: нужен наш поток с доступом к сырому сокету.
     pub async fn open_tls13(&self) -> io::Result<Tls13Stream> {
-        use std::sync::atomic::Ordering;
         let cfg = self.tls.as_ref().ok_or_else(|| other("vision требует TLS"))?;
-        let mut attempt = 0;
-        loop {
-            let owned;
-            let eff = if attempt > 0 {
-                owned = Self::with_reality_pq(cfg);
-                &owned
-            } else {
-                cfg
-            };
-            let tcp = self.tcp().await?;
-            match tls::handshake(tcp, eff).await {
-                Ok(stream) => {
-                    if attempt > 0 {
-                        if let Some(r) = &cfg.reality {
-                            r.post_quantum.store(true, Ordering::Relaxed);
-                        }
-                    }
-                    return Ok(stream);
-                }
-                Err(e) => match retry_reason(&e) {
-                    Some(Retry::RealityWantsPostQuantum) if attempt == 0 => {
-                        crate::info!("tls", "{}: сервер требует X25519MLKEM768, повторяю с длинным hello", self.server);
-                        attempt += 1;
-                    }
-                    _ => return Err(e),
-                },
-            }
-        }
+        self.handshake_tls13(cfg).await
     }
 }
 
