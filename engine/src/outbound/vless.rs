@@ -52,6 +52,11 @@ impl Vless {
             Some(Arc::new(VlessEncClient::parse(enc_str)?))
         };
         let upstream = Upstream::from_opts(o)?;
+        // Vision без дополнительного шифрования обращается к TLS напрямую.
+        // Не обходить выбранный пользователем HTTP-транспорт.
+        if vision && encryption.is_none() && matches!(upstream.transport, Transport::Http(_)) {
+            return Err("vless: Vision несовместим с транспортом HTTP/gRPC".into());
+        }
         let allow_fallback = o.allow_vless_encryption_fallback
             && encryption.is_some()
             && matches!(upstream.transport, Transport::Tcp)

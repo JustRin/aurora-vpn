@@ -49,7 +49,7 @@ private const val PROBE_TIMEOUT_MS = 5000
  * - **Aura** (по умолчанию): наш Rust-движок через прямой JNI-мост [AuraNative],
  *   работает поверх `smoltcp` без локального TCP-слушателя и без запуска Go-рантайма.
  * - **sing-box** (`libbox`): используется при выборе пользователем или при
- *   автоматическом откате для узлов WireGuard/WARP, TUIC, gRPC/HTTP, multiplex.
+ *   автоматическом откате для узлов WireGuard/WARP, TUIC, multiplex.
  *
  * Виджеты, плитка быстрых настроек и `START_STICKY` поднимают последний
  * сохранённый конфиг и движок автономно, без запущенного Tauri/WebView.

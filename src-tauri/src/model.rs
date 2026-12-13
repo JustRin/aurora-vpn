@@ -341,7 +341,10 @@ impl ServerNode {
         ) {
             return false;
         }
-        if matches!(self.network, Network::Grpc | Network::Http) {
+        if matches!(self.network, Network::Grpc | Network::Http)
+            && self.flow.contains("vision")
+            && (self.encryption.is_empty() || self.encryption.eq_ignore_ascii_case("none"))
+        {
             return false;
         }
         if self.mux && !self.flow.contains("vision") {

@@ -30,6 +30,7 @@ const OPT_CHUNK_STREAM: u8 = 0x01;
 const OPT_CHUNK_MASKING: u8 = 0x04;
 const SEC_AES128_GCM: u8 = 3;
 const SEC_CHACHA20: u8 = 4;
+const SEC_NONE: u8 = 5;
 const TAG: usize = 16;
 const MAX_CHUNK: usize = 16 * 1024 - TAG;
 const MAX_WRITE_BATCH: usize = 64 * 1024;
@@ -177,6 +178,7 @@ impl Vmess {
         let security = match o.security.as_str() {
             "" | "auto" | "aes-128-gcm" => SEC_AES128_GCM,
             "chacha20-poly1305" => SEC_CHACHA20,
+            "none" => SEC_NONE,
             other => return Err(format!("vmess: шифр {other} не поддержан")),
         };
         Ok(Self { tag: o.tag.clone(), cmd_key, security, upstream: Upstream::from_opts(o)? })
@@ -199,7 +201,9 @@ impl Vmess {
         header.extend_from_slice(&iv);
         header.extend_from_slice(&key);
         header.push(resp_v);
-        header.push(OPT_CHUNK_STREAM | OPT_CHUNK_MASKING);
+        // У none для TCP и Mux остаётся AEAD-заголовок, тело идёт без чанков.
+        let chunked = self.security != SEC_NONE;
+        header.push(if chunked { OPT_CHUNK_STREAM | OPT_CHUNK_MASKING } else { 0 });
         header.push(((padding as u8) << 4) | self.security);
         header.push(0);
         header.push(cmd);
@@ -219,13 +223,13 @@ impl Vmess {
         let resp_iv = sha256_16(&iv);
         Ok(Box::new(VmessStream {
             io,
-            write_key: body_key(self.security, &key)?,
+            write_key: chunked.then(|| body_key(self.security, &key)).transpose()?,
             write_iv: iv,
             write_count: 0,
             write_mask: shake(&iv),
             wbuf: sealed,
             wpos: 0,
-            read_key: body_key(self.security, &resp_key)?,
+            read_key: chunked.then(|| body_key(self.security, &resp_key)).transpose()?,
             read_iv: resp_iv,
             read_count: 0,
             read_mask: shake(&resp_iv),
@@ -264,13 +268,13 @@ impl Outbound for Vmess {
 
 struct VmessStream {
     io: BoxStream,
-    write_key: LessSafeKey,
+    write_key: Option<LessSafeKey>,
     write_iv: [u8; 16],
     write_count: u16,
     write_mask: Shake128Reader,
     wbuf: Vec<u8>,
     wpos: usize,
-    read_key: LessSafeKey,
+    read_key: Option<LessSafeKey>,
     read_iv: [u8; 16],
     read_count: u16,
     read_mask: Shake128Reader,
@@ -305,7 +309,7 @@ impl VmessStream {
         let nonce = chunk_nonce(self.write_count, &self.write_iv);
         self.write_count = self.write_count.wrapping_add(1);
         let tag = self
-            .write_key
+            .write_key.as_ref().expect("chunked VMess")
             .seal_in_place_separate_tag(nonce, Aad::empty(), &mut self.wbuf[body..])
             .map_err(|_| invalid("vmess: шифрование куска"))?;
         self.wbuf.extend_from_slice(tag.as_ref());
@@ -366,6 +370,14 @@ impl VmessStream {
             }
             return Ok(true);
         }
+        let Some(read_key) = &self.read_key else {
+            if avail == 0 {
+                return Ok(false);
+            }
+            self.plain = (self.rpos, self.rend);
+            self.rpos = self.rend;
+            return Ok(true);
+        };
         match self.chunk_len {
             None => {
                 if avail < 2 {
@@ -389,8 +401,7 @@ impl VmessStream {
                 let start = self.rpos;
                 let nonce = chunk_nonce(self.read_count, &self.read_iv);
                 self.read_count = self.read_count.wrapping_add(1);
-                let plain_len = self
-                    .read_key
+                let plain_len = read_key
                     .open_in_place(nonce, Aad::empty(), &mut self.rbuf[start..start + len])
                     .map_err(|_| invalid("vmess: кусок не прошёл проверку"))?
                     .len();
@@ -443,6 +454,10 @@ impl AsyncWrite for VmessStream {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
         let this = &mut *self;
         // Заголовок и первый кусок сливаем в один сегмент: первый слив не ждём.
+        if this.write_key.is_none() {
+            ready!(this.poll_drain(cx))?;
+            return Pin::new(&mut this.io).poll_write(cx, data);
+        }
         if this.write_count != 0 {
             ready!(this.poll_drain(cx))?;
         }

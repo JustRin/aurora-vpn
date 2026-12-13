@@ -194,6 +194,16 @@ fn start_inner(options: Options, prepared: Option<Prepared>) -> Result<Engine, S
     }
 }
 
+/// Проверка и выбор ядра сохраняют полный список. В журнале достаточно
+/// одного предупреждения на причину, а все теги доступны на уровне debug.
+fn skipped_groups(skipped: &[(String, String)]) -> std::collections::BTreeMap<&str, Vec<&str>> {
+    let mut groups = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+    for (tag, reason) in skipped {
+        groups.entry(reason).or_default().push(tag);
+    }
+    groups
+}
+
 async fn boot(
     prepared: Prepared,
     wintun: Option<PathBuf>,
@@ -201,8 +211,15 @@ async fn boot(
 ) -> Result<Option<inbound::tun::TunHandle>, String> {
     let Prepared { cfg, outbounds, skipped, exempt } = prepared;
     let ctx = engine::build(&cfg, outbounds)?;
-    for (tag, reason) in &skipped {
-        warn!("outbound", "{tag}: {reason}");
+    for (reason, tags) in skipped_groups(&skipped) {
+        if let [tag] = tags.as_slice() {
+            warn!("outbound", "{tag}: {reason}");
+        } else {
+            warn!("outbound", "{reason}. Пропущено узлов: {} (например, {})", tags.len(), tags[0]);
+            for tag in tags {
+                debug!("outbound", "{tag}: {reason}");
+            }
+        }
     }
     engine::install(ctx.clone());
 
@@ -306,6 +323,19 @@ pub fn log_sink(f: impl Fn(&str, &str) + Send + Sync + 'static) -> LogSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_skips_keep_all_tags_per_reason() {
+        let skipped = vec![
+            ("a".into(), "cipher".into()),
+            ("b".into(), "transport".into()),
+            ("c".into(), "cipher".into()),
+        ];
+        let groups = skipped_groups(&skipped);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups["cipher"], ["a", "c"]);
+        assert_eq!(groups["transport"], ["b"]);
+    }
 
     /// Движок один на процесс, а тесты идут параллельно.
     static SERIAL: parking_lot::Mutex<()> = parking_lot::const_mutex(());

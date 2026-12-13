@@ -1,4 +1,8 @@
-//! Путь до сервера: TCP → TLS/REALITY → WebSocket, HTTP Upgrade или XHTTP.
+//! Путь до сервера: TCP → TLS/REALITY → WebSocket, HTTP Upgrade, HTTP, gRPC или XHTTP.
+
+mod grpc;
+mod http2;
+mod v2ray_http;
 
 pub mod ws;
 pub mod xhttp;
@@ -21,6 +25,7 @@ pub enum Transport {
     Tcp,
     Ws(ws::WsOptions),
     HttpUpgrade(ws::WsOptions),
+    Http(v2ray_http::Options),
     Xhttp(xhttp::XhttpState),
 }
 
@@ -102,6 +107,7 @@ fn parse_transport(opts: &TransportOpts) -> Result<Transport, String> {
     }
     let path = if opts.path.is_empty() { "/".to_string() } else { opts.path.clone() };
     match opts.kind.as_str() {
+        "grpc" | "http" => Ok(Transport::Http(v2ray_http::Options::new(opts, host, headers)?)),
         "ws" => Ok(Transport::Ws(ws::WsOptions { path, host, headers })),
         "httpupgrade" => Ok(Transport::HttpUpgrade(ws::WsOptions { path, host, headers })),
         "xhttp" | "splithttp" => Ok(Transport::Xhttp(xhttp::XhttpState::new(xhttp::XhttpOptions {
@@ -124,11 +130,18 @@ impl Upstream {
         // идёт по h2 (если ссылка не указала явно `http/1.1` или `h3`).
         let default_alpn: &[&str] = match transport {
             Transport::Tcp => &[],
-            Transport::Xhttp(_) => &["h2"],
+            Transport::Xhttp(_) | Transport::Http(_) => &["h2"],
             Transport::Ws(_) | Transport::HttpUpgrade(_) => &["http/1.1"],
         };
         let tls = match &o.tls {
-            Some(t) if t.enabled => Some(tls_config(t, &o.server, default_alpn)?),
+            Some(t) if t.enabled => {
+                let mut cfg = tls_config(t, &o.server, default_alpn)?;
+                // HTTP V2Ray с TLS и gRPC не могут продолжить по HTTP/1.1.
+                if matches!(transport, Transport::Http(_)) {
+                    cfg.alpn = vec!["h2".into()];
+                }
+                Some(cfg)
+            }
             _ => None,
         };
         if o.multiplex.as_ref().is_some_and(|m| m["enabled"].as_bool().unwrap_or(false)) {
@@ -204,39 +217,36 @@ impl Upstream {
         }
     }
 
-    pub async fn open(&self) -> io::Result<BoxStream> {
-        if let Transport::Xhttp(state) = &self.transport {
-            let server = self.server.clone();
-            let port = self.port;
-            let tls = self.tls.clone();
-            let dial_base: xhttp::DialBaseFn = Arc::new(move || {
-                let server = server.clone();
-                let tls = tls.clone();
-                Box::pin(async move {
-                    let up = Upstream {
-                        server,
-                        port,
-                        tls: tls.clone(),
-                        transport: Transport::Tcp,
-                        pq_rejected: Default::default(),
-                    };
-                    match &up.tls {
-                        Some(cfg) => up.tls_layer(cfg).await,
-                        None => up.tcp().await,
-                    }
-                })
-            });
-            return xhttp::connect(state, &self.server, self.port, self.tls.as_ref(), dial_base).await;
+    async fn open_base(&self) -> io::Result<BoxStream> {
+        match &self.tls {
+            Some(cfg) => self.tls_layer(cfg).await,
+            None => self.tcp().await,
         }
-        let base = match &self.tls {
-            Some(cfg) => self.tls_layer(cfg).await?,
-            None => self.tcp().await?,
-        };
+    }
+
+    fn dial_base(&self) -> http2::DialBaseFn {
+        let base = Arc::new(Upstream {
+            server: self.server.clone(),
+            port: self.port,
+            tls: self.tls.clone(),
+            transport: Transport::Tcp,
+            pq_rejected: Default::default(),
+        });
+        Arc::new(move || {
+            let base = base.clone();
+            Box::pin(async move { base.open_base().await })
+        })
+    }
+
+    pub async fn open(&self) -> io::Result<BoxStream> {
         match &self.transport {
-            Transport::Tcp => Ok(base),
-            Transport::Ws(options) => ws::connect(base, options, &self.server, false).await,
-            Transport::HttpUpgrade(options) => ws::connect(base, options, &self.server, true).await,
-            Transport::Xhttp(_) => unreachable!(),
+            Transport::Tcp => self.open_base().await,
+            Transport::Ws(options) => ws::connect(self.open_base().await?, options, &self.server, false).await,
+            Transport::HttpUpgrade(options) => ws::connect(self.open_base().await?, options, &self.server, true).await,
+            Transport::Http(opts) => opts.connect(self, self.dial_base()).await,
+            Transport::Xhttp(state) => {
+                xhttp::connect(state, &self.server, self.port, self.tls.as_ref(), self.dial_base()).await
+            }
         }
     }
 

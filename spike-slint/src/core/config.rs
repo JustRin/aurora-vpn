@@ -962,16 +962,20 @@ mod tests {
             local_v4: "172.16.0.2".into(),
             ..tls("Wg", "w")
         };
-        let cfg = build_for_nodes(vec![plain, grpc, tuic, wg], HashMap::new());
+        let http = ServerNode { network: crate::model::Network::Http, path: "/test".into(), ..tls("Http", "h") };
+        let cfg = build_for_nodes(vec![plain, grpc, tuic, wg, http], HashMap::new());
         let path = std::env::temp_dir().join(format!("aura-check-{}.json", std::process::id()));
         std::fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
         let skipped = aura_engine::check(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         let tags: Vec<&str> = skipped.iter().map(|(tag, _)| tag.as_str()).collect();
-        for expected in ["1-Grpc", "2-Tuic", "3-Wg"] {
+        for expected in ["2-Tuic", "3-Wg"] {
             assert!(tags.contains(&expected), "{expected}: {tags:?}");
         }
-        assert!(!tags.contains(&"0-Plain"), "{tags:?}");
+        for supported in ["0-Plain", "1-Grpc", "4-Http"] {
+            assert!(cfg["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == supported));
+            assert!(!tags.contains(&supported), "{tags:?}");
+        }
     }
 
     #[test]

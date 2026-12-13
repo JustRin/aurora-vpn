@@ -4,7 +4,7 @@
 читает тот же `config.json` и отдаёт тот же Clash API, поэтому приложению и
 балансировщику всё равно, какое ядро запущено. Выбор — в настройках приложения,
 раздел «Ядро» (с автоматическим откатом на sing-box/libbox для WireGuard/WARP,
-TUIC, gRPC/HTTP и multiplex).
+TUIC и multiplex).
 
 Это библиотека, и работает она **внутри процесса приложения** на Windows, Linux
 и Android (через JNI `AuraNative` + `VpnService`). На macOS, где GUI запускается
@@ -101,8 +101,8 @@ QUIC-соединении дают 150–585 Мбит/с против 190–930 
 | | |
 |---|---|
 | Входы | `tun` (Windows Wintun, Linux `/dev/net/tun`, macOS `utun`, Android `VpnService` + `smoltcp`), `mixed` (SOCKS5 с UDP, HTTP) |
-| Протоколы | VLESS (+Vision, VLESS Encryption), VMess AEAD, Trojan, Shadowsocks AEAD, Hysteria2, MASQUE, Veil, SOCKS5, direct, block |
-| Транспорт | TCP, TLS, REALITY, WebSocket, XHTTP, HTTP Upgrade |
+| Протоколы | VLESS (+Vision, VLESS Encryption), VMess AEAD (включая явный `security: none`), Trojan, Shadowsocks AEAD и 2022 (AES-128/256-GCM, один PSK), Hysteria2, MASQUE, Veil, SOCKS5, direct, block |
+| Транспорт | TCP, TLS, REALITY, WebSocket, XHTTP, HTTP Upgrade, gRPC Gun (TCP/TLS/REALITY), HTTP V2Ray (HTTP/1.1 без TLS, HTTP/2 с TLS) |
 | UDP | XUDP (VLESS, VMess), Trojan, Shadowsocks, Hysteria2, SOCKS5 |
 | Группы | `selector`, `urltest` |
 | Правила | процесс, домен, суффикс, ключевое слово, CIDR, `.srs`, private, clash_mode, протокол, тип запроса; sniff, resolve, reject, hijack-dns |
@@ -111,15 +111,20 @@ QUIC-соединении дают 150–585 Мбит/с против 190–930 
 | Clash API | `/version`, `/connections`, `/proxies`, `/proxies/:tag/delay`, `/configs` |
 
 Узел, который движок не умеет, не роняет документ: он становится заглушкой, замер
-честно отвечает «недоступен», и балансировщик его обходит.
+честно отвечает «недоступен», и балансировщик его обходит. Журнал объединяет
+повторяющиеся предупреждения по причине. Полный список доступен на уровне
+`debug` и через `aura-engine check -c config.json`.
+
+Для VMess режим `none` отключает шифрование тела пакетов. Защита заголовка
+остаётся включённой. Для конфиденциальности данных в этом режиме нужен TLS.
 
 ## Чего пока нет
 
 Этим пока занимается только sing-box — вернуться на него можно одной кнопкой:
 
 - WireGuard и AmneziaWG, а значит и слой WARP;
-- TUIC, транспорт gRPC и HTTP, multiplex;
-- Shadowsocks 2022 и устаревшие потоковые шифры (`aes-*-cfb`, `chacha20-ietf`);
+- TUIC, gRPC Multi, multiplex;
+- Shadowsocks 2022 с ChaCha20 или цепочкой ключей, устаревшие потоковые шифры (`aes-*-cfb`, `chacha20-ietf`, `rc4-md5`);
 - обфускация Salamander и прыжки по портам у Hysteria2;
 - `.srs` с логическими правилами (в наборах, что качает приложение, их нет);
 - ответ на ICMP-пинг в TUN; `store_fakeip`;
@@ -149,7 +154,7 @@ api.rs         Clash API
 probe.rs       замер задержки
 inbound/       mixed; tun: общий NAT и UDP, windows/ — Wintun, маршруты, WFP
 outbound/      протоколы и группы
-transport/     TCP → TLS → WebSocket
+transport/     TCP, TLS, WebSocket, HTTP Upgrade, HTTP, gRPC, XHTTP
 tls/           свой клиент TLS 1.3 и ClientHello
 tests/stand.mjs  проверка против настоящих серверов
 ```

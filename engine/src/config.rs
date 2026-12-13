@@ -183,6 +183,7 @@ pub struct TransportOpts {
     pub headers: HashMap<String, Value>,
     pub host: Value,
     pub service_name: String,
+    pub method: String,
     /// XHTTP: `auto` (по умолчанию), `stream-one`, `packet-up`, `stream-up`.
     pub mode: String,
 }

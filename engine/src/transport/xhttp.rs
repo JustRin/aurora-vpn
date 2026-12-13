@@ -11,19 +11,20 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
-use h2::client::{ResponseFuture, SendRequest};
+use h2::client::SendRequest;
 use http::{Method, Request, StatusCode};
 use parking_lot::Mutex as SyncMutex;
 use rand::Rng;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, Mutex, Notify};
 
+use super::http2::{format_authority, get_h2_conn, h2_err, DialBaseFn, H2BidiStream, H2Recv, PooledH2, StreamGuard};
 use crate::common::{invalid, other, udp_std_socket, BoxStream};
 use crate::tls::{rustls_config, TlsConfig};
 
@@ -36,8 +37,6 @@ const MAX_UPLOAD_SIZE: usize = 1_000_000;
 const MIN_POST_INTERVAL: Duration = Duration::from_millis(30);
 /// Порог обратного давления буфера отправки `packet-up`.
 const UPLOAD_BUF_LIMIT: usize = 2 * 1024 * 1024;
-/// Потоков на одно HTTP/2-соединение до открытия следующего.
-const H2_STREAMS_PER_CONN: usize = 64;
 /// Размер чанка при отправке данных в H2/H3.
 const WRITE_CHUNK: usize = 16 * 1024;
 
@@ -155,39 +154,7 @@ fn request_path(base_path: &str, suffix: &str, query: &str) -> String {
     out
 }
 
-fn format_authority(host: &str, port: u16, is_tls: bool) -> String {
-    let trimmed = host.trim();
-    if trimmed.contains(':') && !trimmed.starts_with('[') && trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
-        if (is_tls && port == 443) || (!is_tls && port == 80) {
-            return format!("[{trimmed}]");
-        }
-        return format!("[{trimmed}]:{port}");
-    }
-    // Если порт уже задан явно (например `example.com:8443`), не дублируем.
-    if trimmed.rsplit_once(':').is_some_and(|(h, p)| !h.contains(':') && p.parse::<u16>().is_ok()) {
-        return trimmed.to_string();
-    }
-    if (is_tls && port == 443) || (!is_tls && port == 80) {
-        trimmed.to_string()
-    } else {
-        format!("{trimmed}:{port}")
-    }
-}
-
 // ------------------------------------------------------------------ состояние пула
-
-struct PooledH2 {
-    send: SendRequest<Bytes>,
-    dead: Arc<AtomicBool>,
-    streams: Arc<AtomicUsize>,
-    gen: u64,
-}
-
-impl PooledH2 {
-    fn usable(&self, gen: u64) -> bool {
-        !self.dead.load(Ordering::Relaxed) && self.gen == gen
-    }
-}
 
 struct PooledH3 {
     send: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
@@ -229,8 +196,6 @@ impl XhttpState {
         format_authority(host, port, tls.is_some())
     }
 }
-
-pub type DialBaseFn = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = io::Result<BoxStream>> + Send>> + Send + Sync>;
 
 /// Открыть поток XHTTP поверх базового коннектора (TCP/TLS/REALITY) или QUIC (для H3).
 pub async fn connect(
@@ -301,37 +266,6 @@ fn build_h2_request(
         }
     }
     b.body(()).map_err(|e| invalid(format!("xhttp: неверный запрос: {e}")))
-}
-
-async fn get_h2_conn(
-    pool: &Mutex<Vec<PooledH2>>,
-    dial_base: &DialBaseFn,
-) -> io::Result<(SendRequest<Bytes>, Arc<AtomicBool>, Arc<AtomicUsize>)> {
-    let gen = crate::common::network_generation();
-    let mut guard = pool.lock().await;
-    guard.retain(|c| c.usable(gen));
-    if let Some(c) = guard.iter().find(|c| c.streams.load(Ordering::Relaxed) < H2_STREAMS_PER_CONN) {
-        return Ok((c.send.clone(), c.dead.clone(), c.streams.clone()));
-    }
-    let io = dial_base().await?;
-    let (send, conn) = h2::client::Builder::new()
-        .header_table_size(65536)
-        .enable_push(false)
-        .initial_window_size(4 * 1024 * 1024)
-        .initial_connection_window_size(10 * 1024 * 1024)
-        .max_frame_size(16384)
-        .handshake::<_, Bytes>(io)
-        .await
-        .map_err(|e| other(format!("xhttp: рукопожатие HTTP/2: {e}")))?;
-    let dead = Arc::new(AtomicBool::new(false));
-    let flag = dead.clone();
-    tokio::spawn(async move {
-        let _ = conn.await;
-        flag.store(true, Ordering::Relaxed);
-    });
-    let streams = Arc::new(AtomicUsize::new(0));
-    guard.push(PooledH2 { send: send.clone(), dead: dead.clone(), streams: streams.clone(), gen });
-    Ok((send, dead, streams))
 }
 
 async fn connect_h2(
@@ -536,143 +470,6 @@ async fn h2_send_all(tx: &mut h2::SendStream<Bytes>, mut data: Bytes) -> io::Res
         tx.send_data(part, eos).map_err(h2_err)?;
     }
     Ok(())
-}
-
-fn h2_err(e: h2::Error) -> io::Error {
-    let msg = format!("xhttp h2: {e}");
-    if let Some(io) = e.into_io() {
-        return io;
-    }
-    io::Error::new(io::ErrorKind::BrokenPipe, msg)
-}
-
-struct StreamGuard(Arc<AtomicUsize>);
-
-impl StreamGuard {
-    fn new(counter: &Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::Relaxed);
-        Self(counter.clone())
-    }
-}
-
-impl Drop for StreamGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-enum H2RecvState {
-    Waiting(ResponseFuture),
-    Streaming(h2::RecvStream),
-    Done,
-}
-
-struct H2Recv {
-    state: H2RecvState,
-    buf: Bytes,
-    _guard: StreamGuard,
-}
-
-impl H2Recv {
-    fn new(fut: ResponseFuture, guard: StreamGuard) -> Self {
-        Self { state: H2RecvState::Waiting(fut), buf: Bytes::new(), _guard: guard }
-    }
-
-    fn poll_read_inner(&mut self, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        loop {
-            if !self.buf.is_empty() {
-                let n = out.remaining().min(self.buf.len());
-                out.put_slice(&self.buf[..n]);
-                self.buf.advance(n);
-                return Poll::Ready(Ok(()));
-            }
-            match &mut self.state {
-                H2RecvState::Waiting(fut) => {
-                    let resp = match ready!(Pin::new(fut).poll(cx)) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            self.state = H2RecvState::Done;
-                            return Poll::Ready(Err(h2_err(e)));
-                        }
-                    };
-                    if !resp.status().is_success() {
-                        self.state = H2RecvState::Done;
-                        return Poll::Ready(Err(other(format!("xhttp: сервер ответил {}", resp.status()))));
-                    }
-                    self.state = H2RecvState::Streaming(resp.into_body());
-                }
-                H2RecvState::Streaming(body) => match ready!(body.poll_data(cx)) {
-                    Some(Ok(chunk)) => {
-                        if chunk.is_empty() {
-                            continue;
-                        }
-                        let _ = body.flow_control().release_capacity(chunk.len());
-                        self.buf = chunk;
-                    }
-                    Some(Err(e)) => {
-                        self.state = H2RecvState::Done;
-                        return Poll::Ready(Err(h2_err(e)));
-                    }
-                    None => {
-                        self.state = H2RecvState::Done;
-                        return Poll::Ready(Ok(()));
-                    }
-                },
-                H2RecvState::Done => return Poll::Ready(Ok(())),
-            }
-        }
-    }
-}
-
-struct H2BidiStream {
-    recv: H2Recv,
-    tx: h2::SendStream<Bytes>,
-    closed: bool,
-}
-
-impl H2BidiStream {
-    fn new(resp: ResponseFuture, tx: h2::SendStream<Bytes>, guard: StreamGuard) -> Self {
-        Self { recv: H2Recv::new(resp, guard), tx, closed: false }
-    }
-}
-
-impl AsyncRead for H2BidiStream {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        self.recv.poll_read_inner(cx, buf)
-    }
-}
-
-impl AsyncWrite for H2BidiStream {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
-        if data.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let want = data.len().min(WRITE_CHUNK);
-        self.tx.reserve_capacity(want);
-        match ready!(self.tx.poll_capacity(cx)) {
-            Some(Ok(cap)) => {
-                let n = cap.min(data.len());
-                self.tx
-                    .send_data(Bytes::copy_from_slice(&data[..n]), false)
-                    .map_err(h2_err)?;
-                Poll::Ready(Ok(n))
-            }
-            Some(Err(e)) => Poll::Ready(Err(h2_err(e))),
-            None => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "xhttp: поток закрыт"))),
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.closed {
-            self.closed = true;
-            let _ = self.tx.send_data(Bytes::new(), true);
-        }
-        Poll::Ready(Ok(()))
-    }
 }
 
 // ------------------------------------------------------------------ PacketUp буфер

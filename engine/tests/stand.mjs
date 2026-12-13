@@ -16,6 +16,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import dgram from "node:dgram";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -35,6 +36,10 @@ const children = [];
 const UUID = "b831381d-6324-4d53-ad4f-8cda48b30811";
 const PASSWORD = "stand-password";
 const SECRET = "stand-secret";
+const ss2022 = [128, 256].map((bits, i) => ({
+  port: 39022 + i, tag: `ss2022-aes${bits}`, method: `2022-blake3-aes-${bits}-gcm`,
+  password: randomBytes(bits / 8).toString("base64"),
+}));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -142,6 +147,13 @@ const P = {
   vless_httpupgrade: 39013,
   hy2: 39014,
   mask: 39015,
+  grpc: 39016,
+  grpc_reality: 39017,
+  grpc_tls: 39018,
+  http: 39019,
+  http_tls: 39020,
+  vmess_none: 39021,
+  grpc_empty: 39024,
 };
 
 function xrayConfig(keys) {
@@ -175,6 +187,9 @@ function xrayConfig(keys) {
       vless(P.vless_reality, { network: "tcp", ...reality }, "", "b"),
       vless(P.vless_tls_vision, { network: "tcp", ...tls }, "xtls-rprx-vision", "c"),
       vless(P.vless_ws_tls, { network: "ws", wsSettings: { path: "/ws" }, ...tls }, "", "d"),
+      vless(P.grpc_empty, { network: "grpc", grpcSettings: {} }, "", "grpc-empty"),
+      vless(P.grpc, { network: "grpc", grpcSettings: { serviceName: "svc" } }, "", "grpc"),
+      vless(P.grpc_reality, { network: "grpc", grpcSettings: { serviceName: "svc" }, ...reality }, "", "grpc-reality"),
       vless(P.vless_plain, { network: "tcp" }, "", "e"),
       vless(P.vless_httpupgrade, { network: "httpupgrade", httpupgradeSettings: { path: "/up" } }, "", "f"),
       {
@@ -226,9 +241,18 @@ function xrayConfig(keys) {
 }
 
 function singboxServerConfig() {
+  const tls = { enabled: true, alpn: ["h2"], certificate_path: path.join(dir, "cert.pem"), key_path: path.join(dir, "key.pem") };
+  const vless = (tag, port, transport, secure) => ({
+    type: "vless", tag, listen: "127.0.0.1", listen_port: port, users: [{ uuid: UUID }], transport, ...(secure ? { tls } : {}),
+  });
   return {
     log: { level: "warn" },
     inbounds: [
+      ...ss2022.map(({port, ...opts}) => ({ type: "shadowsocks", listen: "127.0.0.1", listen_port: port, ...opts })),
+      vless("grpc-tls", P.grpc_tls, { type: "grpc", service_name: "test" }, true),
+      vless("http", P.http, { type: "http", path: "/test", host: ["localhost"] }, false),
+      vless("http-tls", P.http_tls, { type: "http", path: "/test", host: ["localhost"] }, true),
+      { type: "vmess", tag: "none", listen: "127.0.0.1", listen_port: P.vmess_none, users: [{ uuid: UUID }] },
       {
         type: "hysteria2",
         tag: "hy2-in",
@@ -261,12 +285,20 @@ function outbounds(keys) {
     base("vless-reality", "vless", P.vless_reality, { ...vless, tls: reality("chrome") }),
     base("vless-tls-vision", "vless", P.vless_tls_vision, { ...vless, flow: "xtls-rprx-vision", tls: utls("chrome") }),
     base("vless-ws-tls", "vless", P.vless_ws_tls, { ...vless, tls: utls("chrome"), transport: { type: "ws", path: "/ws", headers: { Host: "localhost" } } }),
+    base("vless-grpc-empty", "vless", P.grpc_empty, { ...vless, transport: { type: "grpc", service_name: "" } }),
+    base("vless-grpc", "vless", P.grpc, { ...vless, transport: { type: "grpc", service_name: "svc" } }),
+    base("vless-grpc-reality", "vless", P.grpc_reality, { ...vless, tls: reality("chrome"), transport: { type: "grpc", service_name: "svc" } }),
+    base("vless-grpc-tls", "vless", P.grpc_tls, { ...vless, tls: utls("chrome"), transport: { type: "grpc", service_name: "test" } }),
+    base("vless-http", "vless", P.http, { ...vless, transport: { type: "http", path: "/test", host: ["localhost"] } }),
+    base("vless-http-tls", "vless", P.http_tls, { ...vless, tls: utls("chrome"), transport: { type: "http", path: "/test", host: ["localhost"] } }),
+    base("vmess-none", "vmess", P.vmess_none, { uuid: UUID, security: "none" }),
     base("vless-plain", "vless", P.vless_plain, vless),
     base("vless-httpupgrade", "vless", P.vless_httpupgrade, { ...vless, transport: { type: "httpupgrade", path: "/up" } }),
     base("trojan-tls", "trojan", P.trojan_tls, { password: PASSWORD, tls: utls("chrome") }),
     base("trojan-ws", "trojan", P.trojan_ws, { password: PASSWORD, tls: utls("android"), transport: { type: "ws", path: "/tr" } }),
     base("vmess-plain", "vmess", P.vmess_plain, { uuid: UUID, security: "auto", alter_id: 0 }),
     base("vmess-ws", "vmess", P.vmess_ws, { uuid: UUID, security: "auto", alter_id: 0, transport: { type: "ws", path: "/vm" } }),
+    ...ss2022.map(({tag, port, ...opts}) => base(tag, "shadowsocks", port, opts)),
     base("ss-chacha", "shadowsocks", P.ss_chacha, { method: "chacha20-ietf-poly1305", password: PASSWORD }),
     base("ss-aes256", "shadowsocks", P.ss_aes256, { method: "aes-256-gcm", password: PASSWORD }),
     base("ss-aes128", "shadowsocks", P.ss_aes128, { method: "aes-128-gcm", password: PASSWORD }),
@@ -292,7 +324,7 @@ function clientConfig(nodes, mixedPort, apiPort, finalTag) {
 }
 
 // ------------------------------------------------------------- SOCKS-клиент
-function socksConnect(mixedPort, host, port) {
+function socksConnect(mixedPort, host, port, udp = false) {
   return new Promise((resolve, reject) => {
     const s = net.connect({ host: "127.0.0.1", port: mixedPort });
     let stage = 0;
@@ -305,15 +337,48 @@ function socksConnect(mixedPort, host, port) {
         buf = buf.subarray(2);
         stage = 1;
         const ip = host.split(".").map(Number);
-        s.write(Buffer.from([5, 1, 0, 1, ...ip, port >> 8, port & 255]));
+        s.write(Buffer.from([5, udp ? 3 : 1, 0, 1, ...ip, port >> 8, port & 255]));
       }
       if (stage === 1 && buf.length >= 10) {
         s.removeListener("data", onData);
-        resolve(s);
+        if (buf[1] !== 0) {
+          s.destroy();
+          reject(new Error(`SOCKS: код ${buf[1]}`));
+        } else {
+          resolve(udp ? { control: s, relay: buf.readUInt16BE(8) } : s);
+        }
       }
     };
     s.on("data", onData);
   });
+}
+
+async function udpEcho(mixed) {
+  const { control, relay } = await socksConnect(mixed, "0.0.0.0", 0, true);
+  const echo = dgram.createSocket("udp4");
+  const client = dgram.createSocket("udp4");
+  try {
+    echo.on("message", (msg, peer) => echo.send(msg, peer.port, peer.address));
+    await new Promise((resolve) => echo.bind(0, "127.0.0.1", resolve));
+    const port = echo.address().port;
+    const head = Buffer.from([0, 0, 0, 1, 127, 0, 0, 1, port >> 8, port & 255]);
+    for (const size of [32, 1200, 512]) {
+      const packet = Buffer.concat([head, randomBytes(size)]);
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("таймаут UDP")), 3000);
+        client.once("message", (msg) => {
+          clearTimeout(timer);
+          if (msg.equals(packet)) resolve();
+          else reject(new Error("ответ UDP не совпал"));
+        });
+        client.send(packet, relay, "127.0.0.1");
+      });
+    }
+  } finally {
+    client.close();
+    echo.close();
+    control.destroy();
+  }
 }
 
 function fetchThrough(mixedPort, urlPath, method = "GET", body = null) {
@@ -455,6 +520,11 @@ for (const node of nodes) {
     const echo = await fetchThrough(MIXED, "/echo", "POST", up);
     if (!echo.body.equals(up)) throw new Error(`эхо разошлось: ${echo.body.length} Б из ${up.length}`);
 
+    if (tag.startsWith("ss2022-") || tag.startsWith("vless-grpc") || ["vless-http", "vless-http-tls", "vmess-none"].includes(tag)) {
+      line.step = "udp";
+      await udpEcho(MIXED);
+    }
+    line.step = "delay";
     const delay = await api(API, "GET", `/proxies/${encodeURIComponent(tag)}/delay?timeout=5000&url=${encodeURIComponent(`http://${TARGET}/generate_204`)}`);
     if (delay.status !== 200) throw new Error(`замер: ${JSON.stringify(delay.json)}`);
     line.delay = delay.json.delay;

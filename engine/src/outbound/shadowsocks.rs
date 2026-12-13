@@ -1,8 +1,7 @@
-//! Shadowsocks AEAD: chacha20-ietf-poly1305, aes-128-gcm, aes-256-gcm.
-//!
-//! Потоковые шифры (aes-*-cfb, chacha20-ietf) — без аутентификации и взломанные —
-//! сюда не попали намеренно; такие узлы становятся заглушками. Семейство 2022 —
-//! отдельная задача: в списках пользователя сейчас его нет.
+//! Shadowsocks AEAD и Shadowsocks 2022 с AES-GCM.
+//! Устаревшие потоковые шифры без аутентификации оставляем отключёнными.
+
+mod sip022;
 
 use std::io;
 use std::net::SocketAddr;
@@ -29,13 +28,15 @@ const MAX_WRITE_BATCH: usize = 64 * 1024;
 struct Cipher {
     alg: &'static aead::Algorithm,
     key_len: usize,
+    sip022: bool,
 }
 
 fn cipher_for(method: &str) -> Option<Cipher> {
+    let sip022 = method.starts_with("2022-blake3-");
     Some(match method {
-        "chacha20-ietf-poly1305" | "chacha20-poly1305" => Cipher { alg: &aead::CHACHA20_POLY1305, key_len: 32 },
-        "aes-256-gcm" => Cipher { alg: &aead::AES_256_GCM, key_len: 32 },
-        "aes-128-gcm" => Cipher { alg: &aead::AES_128_GCM, key_len: 16 },
+        "chacha20-ietf-poly1305" | "chacha20-poly1305" => Cipher { alg: &aead::CHACHA20_POLY1305, key_len: 32, sip022 },
+        "aes-256-gcm" | "2022-blake3-aes-256-gcm" => Cipher { alg: &aead::AES_256_GCM, key_len: 32, sip022 },
+        "aes-128-gcm" | "2022-blake3-aes-128-gcm" => Cipher { alg: &aead::AES_128_GCM, key_len: 16, sip022 },
         _ => return None,
     })
 }
@@ -56,6 +57,11 @@ fn derive_key(password: &str, len: usize) -> Vec<u8> {
 }
 
 fn subkey(cipher: Cipher, master: &[u8], salt: &[u8]) -> io::Result<LessSafeKey> {
+    if cipher.sip022 {
+        let key = blake3::derive_key("shadowsocks 2022 session subkey", &[master, salt].concat());
+        let key = UnboundKey::new(cipher.alg, &key[..cipher.key_len]).map_err(|_| invalid("ss2022: ключ"))?;
+        return Ok(LessSafeKey::new(key));
+    }
     let prk = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, salt), master);
     let expander = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, prk.as_ref());
     let mut okm = Vec::with_capacity(cipher.key_len + 20);
@@ -89,12 +95,12 @@ impl Sealer {
     }
 
     fn seal_chunk(&mut self, plain: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        self.seal(&(plain.len() as u16).to_be_bytes(), out)?;
+        self.seal(plain, out)
+    }
+
+    fn seal(&mut self, plain: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
         let err = |_| invalid("shadowsocks: шифрование");
-        let start = out.len();
-        out.extend_from_slice(&(plain.len() as u16).to_be_bytes());
-        let nonce = self.next();
-        let tag = self.key.seal_in_place_separate_tag(nonce, Aad::empty(), &mut out[start..start + 2]).map_err(err)?;
-        out.extend_from_slice(tag.as_ref());
         let body = out.len();
         out.extend_from_slice(plain);
         let nonce = self.next();
@@ -120,7 +126,11 @@ impl Shadowsocks {
             server: o.server.clone(),
             port: o.server_port,
             cipher,
-            master: derive_key(&o.password, cipher.key_len),
+            master: if cipher.sip022 {
+                sip022::decode_key(&o.password, cipher.key_len)?
+            } else {
+                derive_key(&o.password, cipher.key_len)
+            },
         })
     }
 
@@ -154,7 +164,7 @@ impl Outbound for Shadowsocks {
             cipher: self.cipher,
             master: self.master.clone(),
             sealer,
-            salt_out: Some(salt),
+            salt_out: salt,
             address: Some(address),
             wbuf: Vec::new(),
             wpos: 0,
@@ -169,6 +179,9 @@ impl Outbound for Shadowsocks {
 
     async fn dial_udp(&self, _: &Target) -> io::Result<Box<dyn PacketConn>> {
         let server = self.addr().await?;
+        if self.cipher.sip022 {
+            return Ok(Box::new(sip022::Session::new(server, self.cipher, self.master.clone())?));
+        }
         Ok(Box::new(SsPacket {
             socket: udp_socket(server.is_ipv6())?,
             server,
@@ -183,7 +196,7 @@ struct SsStream {
     cipher: Cipher,
     master: Vec<u8>,
     sealer: Sealer,
-    salt_out: Option<Vec<u8>>,
+    salt_out: Vec<u8>,
     address: Option<Vec<u8>>,
     wbuf: Vec<u8>,
     wpos: usize,
@@ -215,8 +228,9 @@ impl SsStream {
         let Some(address) = self.address.take() else {
             return Ok(0);
         };
-        if let Some(salt) = self.salt_out.take() {
-            self.wbuf.extend_from_slice(&salt);
+        self.wbuf.extend_from_slice(&self.salt_out);
+        if self.cipher.sip022 {
+            return sip022::request(&mut self.sealer, address, data, &mut self.wbuf);
         }
         let room = MAX_CHUNK - address.len();
         let n = data.len().min(room);
@@ -247,6 +261,8 @@ impl AsyncRead for SsStream {
             let avail = this.rend - this.rpos;
             let needed = if this.opener.is_none() {
                 this.cipher.key_len
+            } else if this.cipher.sip022 && this.opener.as_ref().is_some_and(|o| o.nonce == 0) {
+                11 + this.cipher.key_len + TAG
             } else if let Some(len) = this.need_payload {
                 len + TAG
             } else {
@@ -266,7 +282,13 @@ impl AsyncRead for SsStream {
                             .key
                             .open_in_place(nonce, Aad::empty(), &mut this.rbuf[start..start + needed])
                             .map_err(|_| invalid("shadowsocks: длина не прошла проверку (неверный пароль?)"))?;
-                        let len = (usize::from(plain[0]) << 8 | usize::from(plain[1])) & MAX_CHUNK;
+                        let len = if !this.cipher.sip022 {
+                            u16::from_be_bytes([plain[0], plain[1]]) as usize & MAX_CHUNK
+                        } else if opener.nonce == 1 {
+                            sip022::response_len(plain, &this.salt_out)?
+                        } else {
+                            u16::from_be_bytes([plain[0], plain[1]]) as usize
+                        };
                         this.need_payload = Some(len);
                         this.rpos += needed;
                     }
@@ -284,11 +306,18 @@ impl AsyncRead for SsStream {
                 continue;
             }
 
+            if needed > 65536 && this.rbuf.len() < needed {
+                this.rbuf.resize(needed, 0);
+            }
             let space = crate::common::record_space(&mut this.rbuf, &mut this.rpos, &mut this.rend)?;
             let mut read = ReadBuf::new(space);
             ready!(Pin::new(&mut this.io).poll_read(cx, &mut read))?;
             let n = read.filled().len();
             if n == 0 {
+                if this.cipher.sip022 && (avail != 0 || this.need_payload.is_some()
+                    || this.opener.as_ref().is_none_or(|o| o.nonce == 0)) {
+                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                }
                 return Poll::Ready(Ok(()));
             }
             this.rend += n;
@@ -396,7 +425,7 @@ mod tests {
     fn legacy_stream_ciphers_are_refused() {
         assert!(cipher_for("aes-256-cfb").is_none());
         assert!(cipher_for("chacha20-ietf").is_none());
-        assert!(cipher_for("2022-blake3-aes-128-gcm").is_none());
+        assert!(cipher_for("rc4-md5").is_none());
     }
 
     #[test]
