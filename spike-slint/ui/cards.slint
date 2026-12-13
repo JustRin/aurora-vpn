@@ -291,6 +291,10 @@ export component NodeRow inherits Rectangle {
                     kind: "accent";
                 }
                 Chip { label: root.node.proto; }
+                if root.node.legacy: Chip {
+                    label: Str.legacy-cipher;
+                    kind: "warn";
+                }
                 if root.node.country != "": Text {
                     text: root.node.country;
                     vertical-alignment: center;

@@ -23,6 +23,7 @@ import { BALANCERS, balancerMeta, onBackup } from "../lib/balancers";
 import {
   countryName,
   latencyTier,
+  legacyCipher,
   masqueHttp2,
   protocolLabel,
   transportLabel,
@@ -498,6 +499,7 @@ function ServerRows({
         const country = countries[node.address];
         const tier = latencyTier(ms);
         const held = reorder.dragging === node.id;
+        const legacy = legacyCipher(node);
         return (
           <div
             key={node.id}
@@ -536,6 +538,11 @@ function ServerRows({
                   <span className="chip accent">{t("pick.nowChip")}</span>
                 )}
                 <span className="chip">{protocolLabel(node.protocol)}</span>
+                {legacy && (
+                  <span className="chip warn" title={t("srv.legacyCipherDetail")}>
+                    {t("srv.legacyCipher")}
+                  </span>
+                )}
                 {country?.code && (
                   <>
                     <span
@@ -548,7 +555,7 @@ function ServerRows({
                   </>
                 )}
                 <span className="truncate">
-                  {transportLabel(node.security, node.network, node.protocol, node.alpn)}
+                  {legacy ?? transportLabel(node.security, node.network, node.protocol, node.alpn)}
                 </span>
                 {/* Точка — в одном куске с адресом: на телефоне адрес
                     ужимается первым, и она уходит вместе с ним, а не
@@ -903,6 +910,9 @@ function NodeEditor({
               value={current.method}
               onChange={(e) => set({ method: e.target.value })}
             />
+            {legacyCipher(current) && (
+              <span style={{ color: "var(--warn)" }}>{t("srv.legacyCipherDetail")}</span>
+            )}
           </Field>
         )}
 

@@ -392,6 +392,8 @@ export const en: Record<keyof typeof ru, string> = {
   "srv.newServer": "New server",
   "srv.serverParams": "Server settings",
   "srv.saveBtn": "Save",
+  "srv.legacyCipher": "Outdated cipher",
+  "srv.legacyCipherDetail": "This method does not verify data integrity. Choose a server with AES-GCM or ChaCha20-Poly1305.",
   "srv.protocolLabel": "Protocol",
   "srv.addressLabel": "Address",
   "srv.portLabel": "Port",

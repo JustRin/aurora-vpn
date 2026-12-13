@@ -7,6 +7,7 @@ import {
   activeServerLabel,
   countryName,
   latencyTier,
+  legacyCipher,
   protocolLabel,
   transportLabel,
 } from "../lib/format";
@@ -128,6 +129,7 @@ export function ServerPicker() {
       )}
       {nodes.map((node) => {
         const ms = latency[node.id];
+        const legacy = legacyCipher(node);
         const country = countries[node.address];
         const countryFull = countryName(country, lang);
         const on = !strategy && node.id === shownId;
@@ -155,9 +157,10 @@ export function ServerPicker() {
                   </>
                 )}
                 {protocolLabel(node.protocol)} ·{" "}
-                {transportLabel(node.security, node.network, node.protocol, node.alpn)}
+                {legacy ?? transportLabel(node.security, node.network, node.protocol, node.alpn)}
               </span>
             </span>
+            {legacy && <span className="chip warn">{t("srv.legacyCipher")}</span>}
             {routed && <span className="chip accent">{t("pick.nowChip")}</span>}
             <span className={`dot ${latencyTier(ms)}`} />
             <span className="picker-ms">

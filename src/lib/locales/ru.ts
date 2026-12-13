@@ -394,6 +394,8 @@ export const ru = {
   "srv.newServer": "Новый сервер",
   "srv.serverParams": "Параметры сервера",
   "srv.saveBtn": "Сохранить",
+  "srv.legacyCipher": "Устаревший шифр",
+  "srv.legacyCipherDetail": "Этот метод не проверяет целостность данных. Лучше выбрать сервер с AES-GCM или ChaCha20-Poly1305.",
   "srv.protocolLabel": "Протокол",
   "srv.addressLabel": "Адрес",
   "srv.portLabel": "Порт",

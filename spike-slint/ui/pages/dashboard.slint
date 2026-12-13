@@ -56,6 +56,10 @@ component ServerPicker inherits Rectangle {
             font-size: 13.5px * Theme.text-scale;
             color: touch.has-hover || menu.is-open ? Theme.text : Theme.text-dim;
         }
+        if Data.active-legacy != "": VerticalLayout {
+            alignment: center;
+            Chip { label: Str.legacy-cipher; kind: "warn"; }
+        }
         if Data.active-latency != "": VerticalLayout {
             alignment: center;
             Dot { tier: Data.active-tier; }
@@ -215,8 +219,12 @@ component ServerPicker inherits Rectangle {
                                         : "\{row.node.country} · \{row.node.proto} · \{row.node.transport}";
                                     overflow: elide;
                                     font-size: 11.5px * Theme.text-scale;
-                                    color: Theme.text-muted;
+                                    color: row.node.legacy ? Theme.warn : Theme.text-muted;
                                 }
+                            }
+                            if row.node.legacy: VerticalLayout {
+                                alignment: center;
+                                Chip { label: Str.legacy-cipher; kind: "warn"; }
                             }
                             if Conf.balancer != 0 && row.node.id == Data.active-id: VerticalLayout {
                                 alignment: center;

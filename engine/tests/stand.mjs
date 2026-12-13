@@ -36,6 +36,9 @@ const children = [];
 const UUID = "b831381d-6324-4d53-ad4f-8cda48b30811";
 const PASSWORD = "stand-password";
 const SECRET = "stand-secret";
+const legacySS = ["aes-256-cfb", "rc4-md5", "chacha20-ietf"].map((method, i) => ({
+  port: 39025 + i, tag: `legacy-${method}`, method, password: PASSWORD,
+}));
 const ss2022 = [128, 256].map((bits, i) => ({
   port: 39022 + i, tag: `ss2022-aes${bits}`, method: `2022-blake3-aes-${bits}-gcm`,
   password: randomBytes(bits / 8).toString("base64"),
@@ -298,7 +301,7 @@ function outbounds(keys) {
     base("trojan-ws", "trojan", P.trojan_ws, { password: PASSWORD, tls: utls("android"), transport: { type: "ws", path: "/tr" } }),
     base("vmess-plain", "vmess", P.vmess_plain, { uuid: UUID, security: "auto", alter_id: 0 }),
     base("vmess-ws", "vmess", P.vmess_ws, { uuid: UUID, security: "auto", alter_id: 0, transport: { type: "ws", path: "/vm" } }),
-    ...ss2022.map(({tag, port, ...opts}) => base(tag, "shadowsocks", port, opts)),
+    ...[...ss2022, ...legacySS].map(({tag, port, ...opts}) => base(tag, "shadowsocks", port, opts)),
     base("ss-chacha", "shadowsocks", P.ss_chacha, { method: "chacha20-ietf-poly1305", password: PASSWORD }),
     base("ss-aes256", "shadowsocks", P.ss_aes256, { method: "aes-256-gcm", password: PASSWORD }),
     base("ss-aes128", "shadowsocks", P.ss_aes128, { method: "aes-128-gcm", password: PASSWORD }),
@@ -469,12 +472,15 @@ await new Promise((r) => maskTls.listen(P.mask, "127.0.0.1", r));
 
 writeFileSync(path.join(dir, "xray.json"), JSON.stringify(xrayConfig(keys)));
 writeFileSync(path.join(dir, "sb-server.json"), JSON.stringify(singboxServerConfig()));
+const legacy = start(process.execPath, [
+  "--openssl-legacy-provider", path.join(here, "legacy-ss.mjs"), String(ORIGIN_PORT), JSON.stringify(legacySS),
+], "legacy-ss");
 const xray = start(XRAY, ["run", "-c", "xray.json"], "xray");
 const sbServer = start(SINGBOX, ["run", "-c", "sb-server.json"], "sing-box-server");
 await waitPort(P.vless_plain);
 await sleep(800);
-if (xray.exitCode !== null || sbServer.exitCode !== null) {
-  console.error("сервер не поднялся:\n" + xray.lines.join("\n") + sbServer.lines.join("\n"));
+if (legacy.exitCode !== null || xray.exitCode !== null || sbServer.exitCode !== null) {
+  console.error("сервер не поднялся:\n" + xray.lines.join("\n") + sbServer.lines.join("\n") + legacy.lines.join("\n"));
   process.exit(1);
 }
 
@@ -520,7 +526,7 @@ for (const node of nodes) {
     const echo = await fetchThrough(MIXED, "/echo", "POST", up);
     if (!echo.body.equals(up)) throw new Error(`эхо разошлось: ${echo.body.length} Б из ${up.length}`);
 
-    if (tag.startsWith("ss2022-") || tag.startsWith("vless-grpc") || ["vless-http", "vless-http-tls", "vmess-none"].includes(tag)) {
+    if (tag.startsWith("legacy-") || tag.startsWith("ss2022-") || tag.startsWith("vless-grpc") || ["vless-http", "vless-http-tls", "vmess-none"].includes(tag)) {
       line.step = "udp";
       await udpEcho(MIXED);
     }
@@ -583,6 +589,14 @@ for (const [name, ok] of apiChecks) {
 }
 
 const warned = engine.lines.filter((l) => /WARN|ERROR|panic/i.test(l));
+for (const { tag, method } of legacySS) {
+  if (!nodes.some((n) => n.tag === tag)) continue;
+  const logs = warned.filter((l) => l.includes(`Shadowsocks ${method} — устаревшее шифрование`));
+  if (logs.length !== 1) {
+    console.error(`FAIL ${method}: ожидалось одно предупреждение, получено ${logs.length}`);
+    failed++;
+  }
+}
 if (warned.length) console.log("\nжурнал движка:\n" + warned.slice(-15).join("\n"));
 
 // ------------------------------------------------------------------ стресс

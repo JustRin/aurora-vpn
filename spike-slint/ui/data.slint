@@ -8,6 +8,7 @@ export struct ServerNode {
     // Чип протокола («VLESS») и подпись транспорта («REALITY · tcp») уже
     // собраны на стороне Rust, как это делает format.ts в вебе.
     proto: string,
+    legacy: bool,
     transport: string,
     address: string,
     // Двухбуквенный код страны сервера, определённый по его адресу. Пустой,
@@ -111,6 +112,7 @@ export global Data {
     // Выбранный сервер отдельными строками: искать строку в модели средствами
     // Slint нечем, а шапка «Обзора» показывает именно его.
     in-out property <string> active-name;
+    in-out property <string> active-legacy;
     // Подпись выбранного сервера целиком: «US · VLESS · vless-Me». Собрана в
     // Rust — склеивать её в разметке пришлось бы с проверками на каждый пустой
     // кусок.

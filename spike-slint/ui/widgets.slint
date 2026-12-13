@@ -910,7 +910,7 @@ export component Toast inherits Rectangle {
     border-width: 1px;
     border-color: root.kind == "success"
         ? Theme.ok
-        : (root.kind == "error" ? Theme.danger : Theme.border-strong);
+        : (root.kind == "error" ? Theme.danger : (root.kind == "warn" ? Theme.warn : Theme.border-strong));
     drop-shadow-blur: 40px;
     drop-shadow-offset-y: 12px;
     drop-shadow-color: Theme.shadow-deep;

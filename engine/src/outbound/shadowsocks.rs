@@ -1,7 +1,10 @@
 //! Shadowsocks AEAD и Shadowsocks 2022 с AES-GCM.
-//! Устаревшие потоковые шифры без аутентификации оставляем отключёнными.
+//! Потоковые шифры без аутентификации изолированы в legacy.
 
+mod legacy;
 mod sip022;
+
+pub use legacy::legacy_shadowsocks_method;
 
 use std::io;
 use std::net::SocketAddr;
@@ -110,7 +113,14 @@ impl Sealer {
     }
 }
 
-pub struct Shadowsocks {
+pub(super) fn build(o: &OutboundOpts) -> Result<std::sync::Arc<dyn Outbound>, String> {
+    if let Some(legacy) = legacy::Legacy::new(o) {
+        return Ok(std::sync::Arc::new(legacy));
+    }
+    Ok(std::sync::Arc::new(Shadowsocks::new(o)?))
+}
+
+struct Shadowsocks {
     tag: String,
     server: String,
     port: u16,
@@ -422,10 +432,15 @@ mod tests {
     }
 
     #[test]
-    fn legacy_stream_ciphers_are_refused() {
-        assert!(cipher_for("aes-256-cfb").is_none());
-        assert!(cipher_for("chacha20-ietf").is_none());
-        assert!(cipher_for("rc4-md5").is_none());
+    fn stream_ciphers_require_an_explicit_method() {
+        for method in ["aes-256-cfb", "chacha20-ietf", "rc4-md5"] {
+            let opts = OutboundOpts { method: method.into(), ..Default::default() };
+            assert_eq!(build(&opts).unwrap().kind(), "shadowsocks");
+            assert_eq!(legacy_shadowsocks_method(method), Some(method));
+            assert!(cipher_for(method).is_none());
+        }
+        assert_eq!(legacy_shadowsocks_method("chacha20-ietf-poly1305"), None);
+        assert!(build(&OutboundOpts { method: "unknown".into(), ..Default::default() }).is_err());
     }
 
     #[test]

@@ -82,7 +82,7 @@ fn build_one(o: &OutboundOpts) -> Result<Arc<dyn Outbound>, String> {
         "urltest" => Arc::new(group::UrlTest::new(o)),
         "vless" => Arc::new(vless::Vless::new(o)?),
         "trojan" => Arc::new(trojan::Trojan::new(o)?),
-        "shadowsocks" => Arc::new(shadowsocks::Shadowsocks::new(o)?),
+        "shadowsocks" => shadowsocks::build(o)?,
         "vmess" => Arc::new(vmess::Vmess::new(o)?),
         "hysteria2" => Arc::new(hysteria2::Hysteria2::new(o)?),
         "masque" => Arc::new(masque::Masque::new(o)?),

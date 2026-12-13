@@ -61,6 +61,7 @@ fn node(id: &str, name: &str) -> ServerNode {
         id: id.into(),
         name: name.into(),
         proto: "VLESS".into(),
+        legacy: false,
         transport: "REALITY".into(),
         address: "1.2.3.4".into(),
         country: "NL".into(),

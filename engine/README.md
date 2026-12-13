@@ -101,7 +101,7 @@ QUIC-соединении дают 150–585 Мбит/с против 190–930 
 | | |
 |---|---|
 | Входы | `tun` (Windows Wintun, Linux `/dev/net/tun`, macOS `utun`, Android `VpnService` + `smoltcp`), `mixed` (SOCKS5 с UDP, HTTP) |
-| Протоколы | VLESS (+Vision, VLESS Encryption), VMess AEAD (включая явный `security: none`), Trojan, Shadowsocks AEAD и 2022 (AES-128/256-GCM, один PSK), Hysteria2, MASQUE, Veil, SOCKS5, direct, block |
+| Протоколы | VLESS (+Vision, VLESS Encryption), VMess AEAD (включая явный `security: none`), Trojan, Shadowsocks AEAD, 2022 (AES-128/256-GCM, один PSK) и три устаревших потоковых метода, Hysteria2, MASQUE, Veil, SOCKS5, direct, block |
 | Транспорт | TCP, TLS, REALITY, WebSocket, XHTTP, HTTP Upgrade, gRPC Gun (TCP/TLS/REALITY), HTTP V2Ray (HTTP/1.1 без TLS, HTTP/2 с TLS) |
 | UDP | XUDP (VLESS, VMess), Trojan, Shadowsocks, Hysteria2, SOCKS5 |
 | Группы | `selector`, `urltest` |
@@ -115,6 +115,13 @@ QUIC-соединении дают 150–585 Мбит/с против 190–930 
 повторяющиеся предупреждения по причине. Полный список доступен на уровне
 `debug` и через `aura-engine check -c config.json`.
 
+Для совместимости со старыми серверами Shadowsocks поддерживаются `aes-256-cfb`,
+`rc4-md5` и `chacha20-ietf` по TCP и UDP. Они включаются только при явном выборе
+метода в конфигурации. Интерфейс отмечает такие узлы, журнал при запуске
+показывает их количество по каждому методу. Эти шифры не проверяют целостность
+данных. По возможности выбирайте `aes-256-gcm` или `chacha20-ietf-poly1305`.
+Устаревшие методы на стенде проверяет отдельный локальный процесс Node.js с OpenSSL.
+
 Для VMess режим `none` отключает шифрование тела пакетов. Защита заголовка
 остаётся включённой. Для конфиденциальности данных в этом режиме нужен TLS.
 
@@ -124,7 +131,7 @@ QUIC-соединении дают 150–585 Мбит/с против 190–930 
 
 - WireGuard и AmneziaWG, а значит и слой WARP;
 - TUIC, gRPC Multi, multiplex;
-- Shadowsocks 2022 с ChaCha20 или цепочкой ключей, устаревшие потоковые шифры (`aes-*-cfb`, `chacha20-ietf`, `rc4-md5`);
+- Shadowsocks 2022 с ChaCha20 или цепочкой ключей;
 - обфускация Salamander и прыжки по портам у Hysteria2;
 - `.srs` с логическими правилами (в наборах, что качает приложение, их нет);
 - ответ на ICMP-пинг в TUN; `store_fakeip`;

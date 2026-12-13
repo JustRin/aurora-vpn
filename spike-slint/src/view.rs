@@ -37,6 +37,7 @@ pub struct View {
     pub status: Status,
     pub traffic: Traffic,
     pub active_id: String,
+    warned_legacy: Option<(String, &'static str)>,
     /// Раскрытые разделы «Серверов»: id подписки, у своих серверов — пустая
     /// строка. None — пользователь разделов ещё не трогал, и открыт тот, где
     /// лежит выбранный сервер: на сотне узлов страница иначе начинается с
@@ -542,7 +543,7 @@ pub fn toggle_group(ui: &AppWindow, id: &str) {
 /// разметки нечем, поэтому имя и задержка кладутся отдельными свойствами.
 fn render_active(ui: &AppWindow) {
     let data = ui.global::<Data>();
-    with(|view| {
+    let warning = with(|view| {
         // Выбранный пользователем узел — для строки «основной: …» у пункта
         // «С резервом», пока трафик идёт через другой.
         let pinned = view
@@ -573,7 +574,28 @@ fn render_active(ui: &AppWindow) {
                 data.set_active_tier("none".into());
             }
         }
+        let method = active.and_then(legacy_method);
+        data.set_active_legacy(method.unwrap_or_default().into());
+        // Смена задержки или статистики не должна повторять предупреждение.
+        let current = method.map(|m| (view.active_id.clone(), m));
+        if view.warned_legacy == current {
+            return None;
+        }
+        view.warned_legacy = current;
+        method
     });
+    if let Some(method) = warning {
+        let strings = ui.global::<crate::Str>();
+        let title = format!("{} · {method}", strings.get_legacy_cipher());
+        toast(ui, "warn", &title, strings.get_legacy_cipher_detail().as_str());
+    }
+}
+
+fn legacy_method(node: &ServerNode) -> Option<&'static str> {
+    if node.protocol != Protocol::Shadowsocks {
+        return None;
+    }
+    aura_engine::legacy_shadowsocks_method(&node.method)
 }
 
 /// Подпись выбранного сервера: «Нидерланды · VLESS · vless-Me». Здесь страна
@@ -610,6 +632,7 @@ pub fn node_row(
             id: node.id.as_str().into(),
             name: node.name.as_str().into(),
             proto: protocol_label(node.protocol).into(),
+            legacy: legacy_method(node).is_some(),
             transport: transport_label(node).into(),
             address: format!("{}:{}", node.address, node.port).into(),
             country: country.map(|c| c.code.as_str()).unwrap_or_default().into(),
@@ -621,6 +644,7 @@ pub fn node_row(
         id: node.id.as_str().into(),
         name: node.name.as_str().into(),
         proto: protocol_label(node.protocol).into(),
+        legacy: legacy_method(node).is_some(),
         transport: transport_label(node).into(),
         address: format!("{}:{}", node.address, node.port).into(),
         country: country.map(|c| c.code.as_str()).unwrap_or_default().into(),
@@ -663,6 +687,9 @@ fn protocol_label(protocol: Protocol) -> &'static str {
 
 /// `REALITY · ws` — как transportLabel из format.ts.
 fn transport_label(node: &ServerNode) -> String {
+    if let Some(method) = legacy_method(node) {
+        return method.into();
+    }
     match node.protocol {
         // Ни TLS, ни транспорта у WireGuard нет — пара ниже описала бы то, чего нет.
         Protocol::Wireguard => return "WireGuard".into(),
@@ -942,6 +969,25 @@ pub fn dismiss_toast(ui: &AppWindow, id: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_legacy_shadowsocks_rows_are_marked() {
+        let mut node = ServerNode {
+            protocol: Protocol::Shadowsocks,
+            method: "AES-256-CFB".into(),
+            ..Default::default()
+        };
+        for measuring in [false, true] {
+            let row = node_row(&node, None, None, measuring);
+            assert!(row.legacy);
+            assert_eq!(row.transport, "aes-256-cfb");
+        }
+        node.method = "chacha20-ietf-poly1305".into();
+        assert_eq!(legacy_method(&node), None);
+        node.protocol = Protocol::Vless;
+        node.method = "rc4-md5".into();
+        assert_eq!(legacy_method(&node), None);
+    }
 
     #[test]
     fn virtual_rows_follow_group_indices_and_live_updates() {

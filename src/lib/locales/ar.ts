@@ -390,6 +390,8 @@ export const ar: Record<keyof typeof ru, string> = {
   "srv.newServer": "خادم جديد",
   "srv.serverParams": "إعدادات الخادم",
   "srv.saveBtn": "حفظ",
+  "srv.legacyCipher": "تشفير قديم",
+  "srv.legacyCipherDetail": "لا تتحقق هذه الطريقة من سلامة البيانات. اختر خادمًا يستخدم AES-GCM أو ChaCha20-Poly1305.",
   "srv.protocolLabel": "البروتوكول",
   "srv.addressLabel": "العنوان",
   "srv.portLabel": "المنفذ",

@@ -382,6 +382,8 @@ export const ko: Record<keyof typeof ru, string> = {
   "srv.newServer": "새 서버",
   "srv.serverParams": "서버 설정",
   "srv.saveBtn": "저장",
+  "srv.legacyCipher": "오래된 암호 방식",
+  "srv.legacyCipherDetail": "데이터 무결성을 확인하지 않습니다. AES-GCM 또는 ChaCha20-Poly1305를 사용하는 서버를 선택하세요.",
   "srv.protocolLabel": "프로토콜",
   "srv.addressLabel": "주소",
   "srv.portLabel": "포트",

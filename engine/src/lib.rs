@@ -32,6 +32,7 @@ use std::sync::{Arc, Once};
 use std::time::Duration;
 
 pub use log::LogSink;
+pub use outbound::shadowsocks::legacy_shadowsocks_method;
 #[cfg(unix)]
 pub use common::{set_socket_protector, Protector};
 
@@ -80,6 +81,7 @@ pub struct Prepared {
     cfg: config::Config,
     outbounds: outbound::Outbounds,
     skipped: Vec<(String, String)>,
+    legacy: std::collections::BTreeMap<&'static str, usize>,
     exempt: Vec<String>,
 }
 
@@ -91,10 +93,16 @@ impl Prepared {
     fn new(mut cfg: config::Config) -> Self {
         let exempt = cfg.direct_process_paths();
         let (outbounds, skipped) = outbound::Outbounds::build(&cfg.outbounds, &cfg.endpoints);
+        let mut legacy = std::collections::BTreeMap::new();
+        for o in cfg.outbounds.iter().filter(|o| o.kind == "shadowsocks") {
+            if let Some(method) = legacy_shadowsocks_method(&o.method) {
+                *legacy.entry(method).or_default() += 1;
+            }
+        }
         // Параметры каждого сервера уже перенесены в его обработчик.
         cfg.outbounds = Vec::new();
         cfg.endpoints = Vec::new();
-        Self { cfg, outbounds, skipped, exempt }
+        Self { cfg, outbounds, skipped, legacy, exempt }
     }
 }
 
@@ -209,8 +217,11 @@ async fn boot(
     wintun: Option<PathBuf>,
     tun_fd: Option<i32>,
 ) -> Result<Option<inbound::tun::TunHandle>, String> {
-    let Prepared { cfg, outbounds, skipped, exempt } = prepared;
+    let Prepared { cfg, outbounds, skipped, legacy, exempt } = prepared;
     let ctx = engine::build(&cfg, outbounds)?;
+    for (method, count) in legacy {
+        warn!("outbound", "Shadowsocks {method} — устаревшее шифрование без проверки целостности. Узлов: {count}. Рекомендуется AEAD.");
+    }
     for (reason, tags) in skipped_groups(&skipped) {
         if let [tag] = tags.as_slice() {
             warn!("outbound", "{tag}: {reason}");

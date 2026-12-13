@@ -21,7 +21,7 @@ import { WarpToggle } from "../components/WarpToggle";
 import { Empty, Segmented } from "../components/ui";
 import { api, errText } from "../lib/api";
 import { onBackup } from "../lib/balancers";
-import { bytes, duration, speed } from "../lib/format";
+import { bytes, duration, legacyCipher, speed } from "../lib/format";
 import { type MsgKey, osKey, useT } from "../lib/i18n";
 import { IS_MAC, IS_UNIX_DESKTOP } from "../lib/platform";
 import {
@@ -113,6 +113,7 @@ export function Dashboard() {
   // The latency tile and the picker agree on one node: the one carrying
   // traffic, which a balancer may have moved away from the pick.
   const activeNode = nodes.find((n) => n.id === shownServerId(status));
+  const legacy = legacyCipher(activeNode);
   const connected = status.state === "connected";
   const hero = heroState(status);
   const serverDown = hero === "unreachable";
@@ -165,6 +166,16 @@ export function Dashboard() {
           </div>
         </div>
       </div>
+
+      {legacy && (
+        <div className="notice" role="status">
+          <ShieldAlert size={15} color="var(--warn)" style={{ flexShrink: 0 }} />
+          <span className="grow">
+            <strong>{t("srv.legacyCipher")} · {legacy}</strong>{" "}
+            {t("srv.legacyCipherDetail")}
+          </span>
+        </div>
+      )}
 
       {!status.elevated && status.tunnelMode === "tun" && (
         <div className="notice">

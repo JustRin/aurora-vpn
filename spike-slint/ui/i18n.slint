@@ -29,6 +29,8 @@ export global Str {
     out property <string> fmt-no-expiry: root.tr(["бессрочно", "no expiry", "无限期", "無期限", "무기한", "بلا انتهاء", "sem validade"]);
     out property <string> fmt-expired: root.tr(["истекла", "expired", "已过期", "期限切れ", "만료됨", "منتهية", "expirada"]);
     out property <string> fmt-expires-today: root.tr(["истекает сегодня", "expires today", "今天到期", "本日期限切れ", "오늘 만료", "تنتهي اليوم", "expira hoje"]);
+    out property <string> legacy-cipher: root.tr(["Устаревший шифр", "Outdated cipher", "加密方式已过时", "古い暗号方式", "오래된 암호 방식", "تشفير قديم", "Cifra obsoleta"]);
+    out property <string> legacy-cipher-detail: root.tr(["Этот метод не проверяет целостность данных. Лучше выбрать сервер с AES-GCM или ChaCha20-Poly1305.", "This method does not verify data integrity. Choose a server with AES-GCM or ChaCha20-Poly1305.", "此方法不验证数据完整性。建议选择使用 AES-GCM 或 ChaCha20-Poly1305 的服务器。", "データの完全性を検証できません。AES-GCM または ChaCha20-Poly1305 を使用するサーバーを選んでください。", "데이터 무결성을 확인하지 않습니다. AES-GCM 또는 ChaCha20-Poly1305를 사용하는 서버를 선택하세요.", "لا تتحقق هذه الطريقة من سلامة البيانات. اختر خادمًا يستخدم AES-GCM أو ChaCha20-Poly1305.", "Este método não verifica a integridade dos dados. Prefira um servidor com AES-GCM ou ChaCha20-Poly1305."]);
     out property <string> srv-updated-when: root.tr(["обновлено {when}", "updated {when}", "{when}更新", "{when}に更新", "{when} 갱신", "حُدّث {when}", "atualizado {when}"]);
     out property <string> srv-server-one: root.tr(["сервер", "server", "台服务器", "台のサーバー", "개 서버", "خادم", "servidor"]);
     out property <string> srv-server-few: root.tr(["сервера", "servers", "台服务器", "台のサーバー", "개 서버", "خوادم", "servidores"]);

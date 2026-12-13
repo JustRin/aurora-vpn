@@ -377,6 +377,8 @@ export const zh: Record<keyof typeof ru, string> = {
   "srv.newServer": "新服务器",
   "srv.serverParams": "服务器设置",
   "srv.saveBtn": "保存",
+  "srv.legacyCipher": "加密方式已过时",
+  "srv.legacyCipherDetail": "此方法不验证数据完整性。建议选择使用 AES-GCM 或 ChaCha20-Poly1305 的服务器。",
   "srv.protocolLabel": "协议",
   "srv.addressLabel": "地址",
   "srv.portLabel": "端口",

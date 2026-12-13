@@ -389,6 +389,8 @@ export const ja: Record<keyof typeof ru, string> = {
   "srv.newServer": "新しいサーバー",
   "srv.serverParams": "サーバーの設定",
   "srv.saveBtn": "保存",
+  "srv.legacyCipher": "古い暗号方式",
+  "srv.legacyCipherDetail": "データの完全性を検証できません。AES-GCM または ChaCha20-Poly1305 を使用するサーバーを選んでください。",
   "srv.protocolLabel": "プロトコル",
   "srv.addressLabel": "アドレス",
   "srv.portLabel": "ポート",
