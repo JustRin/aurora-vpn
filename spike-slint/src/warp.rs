@@ -258,20 +258,21 @@ impl WarpAccount {
 
     /// A node carrying this account, for the server list.
     pub fn to_node(&self, id: String, name: String) -> ServerNode {
-        ServerNode {
+        let mut node = ServerNode {
             id,
             name,
             protocol: Protocol::Wireguard,
             address: self.endpoint_host.clone(),
             port: self.endpoint_port,
-            private_key: self.private_key.clone(),
-            peer_public_key: self.peer_public_key.clone(),
-            local_v4: self.v4.clone(),
-            local_v6: self.v6.clone(),
-            reserved: self.reserved.clone(),
-            raw_link: format!("warp://{}:{}", self.endpoint_host, self.endpoint_port),
             ..Default::default()
-        }
+        };
+        node.set_private_key(self.private_key.clone());
+        node.set_peer_public_key(self.peer_public_key.clone());
+        node.set_local_v4(self.v4.clone());
+        node.set_local_v6(self.v6.clone());
+        node.set_reserved(self.reserved.clone());
+        node.set_raw_link(format!("warp://{}:{}", self.endpoint_host, self.endpoint_port));
+        node
     }
 }
 

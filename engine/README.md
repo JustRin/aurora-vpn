@@ -3,8 +3,8 @@
 Сетевой движок Aurora VPN на Rust. Основное ядро на Windows, Linux, macOS и Android:
 читает тот же `config.json` и отдаёт тот же Clash API, поэтому приложению и
 балансировщику всё равно, какое ядро запущено. Выбор — в настройках приложения,
-раздел «Ядро» (с автоматическим откатом на sing-box/libbox для WireGuard/WARP,
-TUIC и multiplex).
+раздел «Ядро» (с автоматическим откатом на sing-box/libbox для WireGuard/WARP
+и multiplex).
 
 Это библиотека, и работает она **внутри процесса приложения** на Windows, Linux
 и Android (через JNI `AuraNative` + `VpnService`). На macOS, где GUI запускается
@@ -102,9 +102,9 @@ QUIC-соединении дают 150–585 Мбит/с против 190–930 
 | | |
 |---|---|
 | Входы | `tun` (Windows Wintun, Linux `/dev/net/tun`, macOS `utun`, Android `VpnService` + `smoltcp`), `mixed` (SOCKS5 с UDP, HTTP) |
-| Протоколы | VLESS (+Vision, VLESS Encryption), VMess AEAD (включая явный `security: none`), Trojan, Shadowsocks AEAD, 2022 (AES-128/256-GCM, один PSK) и три устаревших потоковых метода, Hysteria2, MASQUE, Veil, SOCKS5, direct, block |
+| Протоколы | VLESS (+Vision, VLESS Encryption), VMess AEAD (включая явный `security: none`), Trojan, Shadowsocks AEAD, 2022 (`aes-128/256-gcm` с цепочками ключей EIH и `chacha20-poly1305`) и устаревшие потоковые методы (`aes-128/192/256-cfb/ctr`, `rc4-md5`, `chacha20-ietf`, `xchacha20`), Hysteria2 (+Salamander), TUIC v5, MASQUE, Veil, SOCKS5, direct, block |
 | Транспорт | TCP, TLS, REALITY, WebSocket, XHTTP, HTTP Upgrade, gRPC Gun (TCP/TLS/REALITY), HTTP V2Ray (HTTP/1.1 без TLS, HTTP/2 с TLS) |
-| UDP | XUDP (VLESS, VMess), Trojan, Shadowsocks, Hysteria2, SOCKS5 |
+| UDP | XUDP (VLESS, VMess), Trojan, Shadowsocks, Hysteria2, TUIC (`native` и `quic`), SOCKS5 |
 | Группы | `selector`, `urltest` |
 | Правила | процесс, домен, суффикс, ключевое слово, CIDR, `.srs`, private, clash_mode, протокол, тип запроса; sniff, resolve, reject, hijack-dns |
 | Сниффинг | TLS, HTTP, QUIC v1, DNS |
@@ -116,8 +116,8 @@ QUIC-соединении дают 150–585 Мбит/с против 190–930 
 повторяющиеся предупреждения по причине. Полный список доступен на уровне
 `debug` и через `aura-engine check -c config.json`.
 
-Для совместимости со старыми серверами Shadowsocks поддерживаются `aes-256-cfb`,
-`rc4-md5` и `chacha20-ietf` по TCP и UDP. Они включаются только при явном выборе
+Для совместимости со старыми серверами Shadowsocks поддерживаются `aes-128/192/256-cfb`,
+`aes-128/192/256-ctr`, `rc4-md5`, `chacha20-ietf` и `xchacha20` по TCP и UDP. Они включаются только при явном выборе
 метода в конфигурации. Интерфейс отмечает такие узлы, журнал при запуске
 показывает их количество по каждому методу. Эти шифры не проверяют целостность
 данных. По возможности выбирайте `aes-256-gcm` или `chacha20-ietf-poly1305`.
@@ -131,9 +131,8 @@ QUIC-соединении дают 150–585 Мбит/с против 190–930 
 Этим пока занимается только sing-box — вернуться на него можно одной кнопкой:
 
 - WireGuard и AmneziaWG, а значит и слой WARP;
-- TUIC, gRPC Multi, multiplex;
-- Shadowsocks 2022 с ChaCha20 или цепочкой ключей;
-- обфускация Salamander и прыжки по портам у Hysteria2;
+- gRPC Multi, multiplex;
+- прыжки по портам у Hysteria2;
 - `.srs` с логическими правилами (в наборах, что качает приложение, их нет);
 - ответ на ICMP-пинг в TUN; `store_fakeip`;
 - Linux, macOS и Android: там по-прежнему sing-box и libbox. Движок на них собирается

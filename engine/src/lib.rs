@@ -40,8 +40,8 @@ pub const VERSION_LINE: &str = concat!("aura-engine version ", env!("CARGO_PKG_V
 
 /// Рабочих потоков столько, сколько реально нужно перекачке и шифрованию, а не
 /// по числу всех ядер: на 24-ядерной машине sing-box держит три с лишним десятка
-/// потоков впустую.
-const MAX_WORKERS: usize = 8;
+/// потоков впустую. Четырёх хватает и на гигабитный трафик, и на пинг-замеры.
+const MAX_WORKERS: usize = 4;
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 /// Движок один на процесс: адаптер, порты и DNS у него общесистемные.
@@ -68,6 +68,26 @@ pub fn stats_snapshot() -> (u64, u64, usize) {
     engine::try_global()
         .map(|ctx| ctx.tracker.counters())
         .unwrap_or((0, 0, 0))
+}
+
+/// Зарегистрировать один исходящий узел в работающем движке из JSON-объекта
+/// sing-box/aura и (если передан `selector_tag`) добавить его в группу-селектор.
+pub fn upsert_outbound_json(raw: &[u8], selector_tag: Option<&str>) -> Result<(), String> {
+    let opts: config::OutboundOpts =
+        serde_json::from_slice(raw).map_err(|e| format!("разбор исходящего: {e}"))?;
+    let ctx = engine::try_global().ok_or_else(|| "ядро не запущено".to_string())?;
+    ctx.outbounds.upsert(&opts, selector_tag)
+}
+
+/// Измерить задержку одного исходящего без его постоянной регистрации в движке:
+/// обработчик создаётся на время замера и сразу освобождается.
+pub async fn probe_outbound_json(raw: &[u8], url: &str, timeout_ms: u32) -> Result<u32, String> {
+    let opts: config::OutboundOpts =
+        serde_json::from_slice(raw).map_err(|e| format!("разбор исходящего: {e}"))?;
+    let leaf = outbound::build_one(&opts)?;
+    probe::measure_outbound(leaf, url, timeout_ms, true)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 pub struct Engine {
@@ -173,7 +193,7 @@ fn start_inner(options: Options, prepared: Option<Prepared>) -> Result<Engine, S
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, MAX_WORKERS);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
-        .max_blocking_threads(32)
+        .max_blocking_threads(8)
         .thread_name("aura-worker")
         .thread_keep_alive(Duration::from_secs(10))
         .enable_all()

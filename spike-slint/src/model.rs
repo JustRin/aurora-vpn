@@ -1,6 +1,10 @@
-use std::sync::{Arc, OnceLock};
+use std::borrow::Cow;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use serde::{Deserialize, Serialize};
+use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+use base64::Engine;
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Map, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -139,8 +143,191 @@ pub enum Security {
     Reality,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+/// RFC 3986 unreserved characters are left unescaped in reconstructed links.
+const URI_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+fn empty_awg() -> Arc<AwgParams> {
+    static EMPTY_AWG: OnceLock<Arc<AwgParams>> = OnceLock::new();
+    EMPTY_AWG.get_or_init(Arc::default).clone()
+}
+
+fn empty_awg_ref() -> &'static AwgParams {
+    static EMPTY_AWG_VAL: OnceLock<AwgParams> = OnceLock::new();
+    EMPTY_AWG_VAL.get_or_init(AwgParams::default)
+}
+
+/// Share a single `Arc<str>` across all nodes belonging to the same subscription
+/// (e.g. ~5 000 FREE nodes). Entries self-prune once no node holds them.
+pub fn intern_sub_id(id: &str) -> Arc<str> {
+    static SUB_IDS: OnceLock<Mutex<Vec<Weak<str>>>> = OnceLock::new();
+    let mut list = SUB_IDS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut found: Option<Arc<str>> = None;
+    list.retain(|weak| match weak.upgrade() {
+        Some(arc) => {
+            if &*arc == id {
+                found = Some(arc);
+            }
+            true
+        }
+        None => false,
+    });
+    if let Some(arc) = found {
+        return arc;
+    }
+    let arc: Arc<str> = Arc::from(id);
+    list.push(Arc::downgrade(&arc));
+    arc
+}
+
+/// Avoid per-node heap allocations for the 11 standard uTLS fingerprints.
+pub fn intern_fingerprint(raw: &str) -> Cow<'static, str> {
+    if raw.is_empty() {
+        return Cow::Borrowed("");
+    }
+    if let Some(&known) = KNOWN_FINGERPRINTS.iter().find(|&&k| k == raw) {
+        return Cow::Borrowed(known);
+    }
+    Cow::Owned(raw.to_string())
+}
+
+/// Avoid per-node heap allocations for standard XTLS flow names.
+pub fn intern_flow(raw: &str) -> Cow<'static, str> {
+    match raw {
+        "" => Cow::Borrowed(""),
+        "xtls-rprx-vision" => Cow::Borrowed("xtls-rprx-vision"),
+        "xtls-rprx-vision-udp443" => Cow::Borrowed("xtls-rprx-vision-udp443"),
+        other => Cow::Owned(other.to_string()),
+    }
+}
+
+/// WireGuard / WARP / AmneziaWG-only fields, boxed so VLESS/Trojan/VMess/SS
+/// nodes pay zero bytes for them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgExtra {
+    pub private_key: String,
+    pub peer_public_key: String,
+    pub local_v4: String,
+    pub local_v6: String,
+    pub reserved: Vec<u8>,
+    pub mtu: u16,
+    pub keepalive: u16,
+    pub pre_shared_key: String,
+    pub awg: Arc<AwgParams>,
+}
+
+impl Default for WgExtra {
+    fn default() -> Self {
+        Self {
+            private_key: String::new(),
+            peer_public_key: String::new(),
+            local_v4: String::new(),
+            local_v6: String::new(),
+            reserved: Vec::new(),
+            // WARP's own client advertises 1280: the tunnel rides inside UDP that
+            // itself crosses networks of unknown MTU, and 1420 fragments there.
+            mtu: 1280,
+            keepalive: 30,
+            pre_shared_key: String::new(),
+            awg: empty_awg(),
+        }
+    }
+}
+
+impl WgExtra {
+    fn is_default(&self) -> bool {
+        self.private_key.is_empty()
+            && self.peer_public_key.is_empty()
+            && self.local_v4.is_empty()
+            && self.local_v6.is_empty()
+            && self.reserved.is_empty()
+            && self.mtu == 1280
+            && self.keepalive == 30
+            && self.pre_shared_key.is_empty()
+            && self.awg.is_empty()
+    }
+}
+
+/// Hysteria2-only fields (salamander obfuscation and port hopping).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hy2Extra {
+    pub obfs: String,
+    pub obfs_password: String,
+    pub hop_ports: Vec<String>,
+}
+
+impl Hy2Extra {
+    fn is_empty(&self) -> bool {
+        self.obfs.is_empty() && self.obfs_password.is_empty() && self.hop_ports.is_empty()
+    }
+}
+
+/// Cold / protocol-specific fields stored out-of-line so a standard VLESS
+/// Reality node takes ~320 bytes instead of ~768 bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeExtra {
+    /// shadowsocks cipher
+    pub method: Box<str>,
+    /// vmess legacy field, kept because old 3x-ui inbounds still emit it
+    pub alter_id: u16,
+    /// vmess `scy` (empty means `"auto"`)
+    pub vmess_security: Box<str>,
+    pub service_name: Box<str>,
+    pub alpn: Box<[String]>,
+    /// REALITY `spx` when other than `""` or `"/"` (used only by Xray).
+    pub spider_x: Box<str>,
+    /// VLESS Encryption (`mlkem768x25519plus…`).
+    pub encryption: Box<str>,
+    /// MASQUE HTTP Basic user.
+    pub username: Box<str>,
+    /// Verbatim source text for formats that cannot be reconstructed into a
+    /// standard URI (WireGuard/AmneziaWG `.conf`, `vpn://`, MASQUE JSON).
+    pub raw_link: Box<str>,
+    pub wg: Option<Box<WgExtra>>,
+    pub hy2: Option<Box<Hy2Extra>>,
+}
+
+impl NodeExtra {
+    fn is_empty(&self) -> bool {
+        self.method.is_empty()
+            && self.alter_id == 0
+            && self.vmess_security.is_empty()
+            && self.service_name.is_empty()
+            && self.alpn.is_empty()
+            && self.spider_x.is_empty()
+            && self.encryption.is_empty()
+            && self.username.is_empty()
+            && self.raw_link.is_empty()
+            && self.wg.as_ref().is_none_or(|w| w.is_default())
+            && self.hy2.as_ref().is_none_or(|h| h.is_empty())
+    }
+}
+
+/// Whether `raw_link` must be kept verbatim because it carries information that
+/// [`ServerNode::share_link`] cannot reconstruct (e.g. `.conf`, `vpn://`, MASQUE JSON).
+fn must_keep_raw_link(protocol: Protocol, raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    match protocol {
+        Protocol::Amneziawg | Protocol::Masque => true,
+        Protocol::Wireguard => {
+            raw.starts_with("[Interface]")
+                || raw.starts_with("[interface]")
+                || raw.starts_with("vpn://")
+                || raw.starts_with("warp://")
+        }
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ServerNode {
     pub id: String,
     pub name: String,
@@ -148,88 +335,267 @@ pub struct ServerNode {
     pub address: String,
     pub port: u16,
 
-    // ---- credentials (only some apply per protocol) ----
+    // ---- hot credentials ----
     pub uuid: String,
     pub password: String,
-    /// shadowsocks cipher
-    pub method: String,
-    /// vmess legacy field, kept because old 3x-ui inbounds still emit it
-    pub alter_id: u16,
-    /// vmess `scy`
-    pub vmess_security: String,
 
-    // ---- transport ----
+    // ---- hot transport ----
     pub network: Network,
     pub path: String,
     pub host: String,
-    pub service_name: String,
 
-    // ---- security ----
+    // ---- hot security ----
     pub security: Security,
     pub sni: String,
-    pub alpn: Vec<String>,
     /// uTLS fingerprint (chrome, firefox, safari, randomized, ...)
-    pub fingerprint: String,
+    pub fingerprint: Cow<'static, str>,
     /// REALITY public key (`pbk`)
     pub public_key: String,
     /// REALITY short id (`sid`)
     pub short_id: String,
     pub allow_insecure: bool,
     /// `xtls-rprx-vision` and friends
-    pub flow: String,
-    /// REALITY `spx`, used only by Xray.
-    pub spider_x: String,
-    /// VLESS Encryption (`mlkem768x25519plus…`). Empty or `none` for the classic
-    /// behaviour. Only Xray implements the non-trivial values.
-    pub encryption: String,
-
+    pub flow: Cow<'static, str>,
     pub mux: bool,
-
-    // ---- hysteria2 ----
-    /// QUIC-обфускация; пусто — без неё. Единственный тип — «salamander».
-    pub obfs: String,
-    pub obfs_password: String,
-    /// Диапазоны прыжковых портов в форме sing-box («20000:50000»); основной
-    /// порт остаётся в `port`.
-    pub hop_ports: Vec<String>,
-
-    // ---- wireguard / WARP ----
-    /// Our own x25519 secret, base64. The peer lives in `address`/`port`.
-    pub private_key: String,
-    pub peer_public_key: String,
-    /// Addresses of the virtual interface, bare (`172.16.0.2`); the prefix
-    /// length is implied — a WireGuard client owns exactly its own address.
-    pub local_v4: String,
-    pub local_v6: String,
-    /// WARP tags every packet with three bytes derived from the account's
-    /// `client_id`; a plain WireGuard peer leaves this empty.
-    pub reserved: Vec<u8>,
-    pub mtu: u16,
-    /// Seconds between keepalives; 0 leaves it off.
-    pub keepalive: u16,
-    /// `PresharedKey`: an optional second secret shared with the peer.
-    pub pre_shared_key: String,
-
-    // ---- amneziawg ----
-    /// Left out of the stored node when empty: only AmneziaWG nodes carry it.
-    #[serde(skip_serializing_if = "AwgParams::is_empty")]
-    pub awg: Arc<AwgParams>,
-
-    // ---- masque ----
-    /// HTTP Basic user of the CONNECT-IP request — the 3x-ui client's email.
-    /// The password lives in `password`; the HTTP version is chosen by `alpn`.
-    pub username: String,
+    /// Compact flag for the ubiquitous `spx=/` on 3x-ui REALITY links so it
+    /// does not force a heap `Box<NodeExtra>` on every node.
+    pub(crate) spider_x_root: bool,
 
     /// Set when the node came from a subscription, so refreshes can replace it.
-    pub subscription_id: Option<String>,
-    pub raw_link: String,
+    /// Interned via [`intern_sub_id`] so thousands of nodes share one allocation.
+    pub subscription_id: Option<Arc<str>>,
+    pub(crate) extra: Option<Box<NodeExtra>>,
 }
 
 impl Default for ServerNode {
     fn default() -> Self {
-        // У большинства узлов параметры AmneziaWG пусты.
-        // Общий пустой набор не требует отдельной аллокации на каждый узел.
-        static EMPTY_AWG: OnceLock<Arc<AwgParams>> = OnceLock::new();
+        Self {
+            id: String::new(),
+            name: String::new(),
+            protocol: Protocol::default(),
+            address: String::new(),
+            port: 443,
+            uuid: String::new(),
+            password: String::new(),
+            network: Network::default(),
+            path: String::new(),
+            host: String::new(),
+            security: Security::default(),
+            sni: String::new(),
+            fingerprint: Cow::Borrowed(""),
+            public_key: String::new(),
+            short_id: String::new(),
+            allow_insecure: false,
+            flow: Cow::Borrowed(""),
+            mux: false,
+            spider_x_root: false,
+            subscription_id: None,
+            extra: None,
+        }
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
+fn is_default_mtu(v: &u16) -> bool {
+    *v == 1280
+}
+
+fn is_default_keepalive(v: &u16) -> bool {
+    *v == 30
+}
+
+fn is_default_network(n: &Network) -> bool {
+    *n == Network::Tcp
+}
+
+fn is_default_security(s: &Security) -> bool {
+    *s == Security::None
+}
+
+/// Flat on-disk JSON representation, identical to the original schema but
+/// omitting empty/default fields so `servers.json` stays compact.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SerServerNode<'a> {
+    id: &'a str,
+    name: &'a str,
+    protocol: Protocol,
+    address: &'a str,
+    port: u16,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    uuid: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    password: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    method: &'a str,
+    #[serde(skip_serializing_if = "is_zero_u16")]
+    alter_id: u16,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    vmess_security: &'a str,
+    #[serde(skip_serializing_if = "is_default_network")]
+    network: Network,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    path: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    host: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    service_name: &'a str,
+    #[serde(skip_serializing_if = "is_default_security")]
+    security: Security,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    sni: &'a str,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    alpn: &'a [String],
+    #[serde(skip_serializing_if = "str::is_empty")]
+    fingerprint: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    public_key: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    short_id: &'a str,
+    #[serde(skip_serializing_if = "is_false")]
+    allow_insecure: bool,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    flow: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    spider_x: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    encryption: &'a str,
+    #[serde(skip_serializing_if = "is_false")]
+    mux: bool,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    obfs: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    obfs_password: &'a str,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    hop_ports: &'a [String],
+    #[serde(skip_serializing_if = "str::is_empty")]
+    private_key: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    peer_public_key: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    local_v4: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    local_v6: &'a str,
+    #[serde(skip_serializing_if = "<[u8]>::is_empty")]
+    reserved: &'a [u8],
+    #[serde(skip_serializing_if = "is_default_mtu")]
+    mtu: u16,
+    #[serde(skip_serializing_if = "is_default_keepalive")]
+    keepalive: u16,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pre_shared_key: &'a str,
+    #[serde(skip_serializing_if = "AwgParams::is_empty")]
+    awg: &'a AwgParams,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    username: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subscription_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    raw_link: &'a str,
+}
+
+impl Serialize for ServerNode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let view = SerServerNode {
+            id: &self.id,
+            name: &self.name,
+            protocol: self.protocol,
+            address: &self.address,
+            port: self.port,
+            uuid: &self.uuid,
+            password: &self.password,
+            method: self.method(),
+            alter_id: self.alter_id(),
+            vmess_security: self.vmess_security(),
+            network: self.network,
+            path: &self.path,
+            host: &self.host,
+            service_name: self.service_name(),
+            security: self.security,
+            sni: &self.sni,
+            alpn: self.alpn(),
+            fingerprint: self.fingerprint.as_ref(),
+            public_key: &self.public_key,
+            short_id: &self.short_id,
+            allow_insecure: self.allow_insecure,
+            flow: self.flow.as_ref(),
+            spider_x: self.spider_x(),
+            encryption: self.encryption(),
+            mux: self.mux,
+            obfs: self.obfs(),
+            obfs_password: self.obfs_password(),
+            hop_ports: self.hop_ports(),
+            private_key: self.private_key(),
+            peer_public_key: self.peer_public_key(),
+            local_v4: self.local_v4(),
+            local_v6: self.local_v6(),
+            reserved: self.reserved(),
+            mtu: self.mtu(),
+            keepalive: self.keepalive(),
+            pre_shared_key: self.pre_shared_key(),
+            awg: self.awg(),
+            username: self.username(),
+            subscription_id: self.subscription_id.as_deref(),
+            raw_link: self.raw_link(),
+        };
+        view.serialize(serializer)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RawServerNode {
+    id: String,
+    name: String,
+    protocol: Protocol,
+    address: String,
+    port: u16,
+    uuid: String,
+    password: String,
+    method: String,
+    alter_id: u16,
+    vmess_security: String,
+    network: Network,
+    path: String,
+    host: String,
+    service_name: String,
+    security: Security,
+    sni: String,
+    alpn: Vec<String>,
+    fingerprint: String,
+    public_key: String,
+    short_id: String,
+    allow_insecure: bool,
+    flow: String,
+    spider_x: String,
+    encryption: String,
+    mux: bool,
+    obfs: String,
+    obfs_password: String,
+    hop_ports: Vec<String>,
+    private_key: String,
+    peer_public_key: String,
+    local_v4: String,
+    local_v6: String,
+    reserved: Vec<u8>,
+    mtu: u16,
+    keepalive: u16,
+    pre_shared_key: String,
+    awg: Option<Arc<AwgParams>>,
+    username: String,
+    subscription_id: Option<String>,
+    raw_link: String,
+}
+
+impl Default for RawServerNode {
+    fn default() -> Self {
         Self {
             id: String::new(),
             name: String::new(),
@@ -264,16 +630,78 @@ impl Default for ServerNode {
             local_v4: String::new(),
             local_v6: String::new(),
             reserved: Vec::new(),
-            // WARP's own client advertises 1280: the tunnel rides inside UDP that
-            // itself crosses networks of unknown MTU, and 1420 fragments there.
             mtu: 1280,
             keepalive: 30,
             pre_shared_key: String::new(),
-            awg: EMPTY_AWG.get_or_init(Arc::default).clone(),
+            awg: None,
             username: String::new(),
             subscription_id: None,
             raw_link: String::new(),
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for ServerNode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawServerNode::deserialize(deserializer)?;
+        // Plain TCP has no transport Host header; drop copies of `sni` written
+        // by older versions so legacy `servers.json` files compact on first load.
+        let host = if raw.network == Network::Tcp && !raw.sni.is_empty() && raw.host == raw.sni {
+            String::new()
+        } else {
+            raw.host
+        };
+        let mut node = ServerNode {
+            id: raw.id,
+            name: raw.name,
+            protocol: raw.protocol,
+            address: raw.address,
+            port: raw.port,
+            uuid: raw.uuid,
+            password: raw.password,
+            network: raw.network,
+            path: raw.path,
+            host,
+            security: raw.security,
+            sni: raw.sni,
+            fingerprint: intern_fingerprint(&raw.fingerprint),
+            public_key: raw.public_key,
+            short_id: raw.short_id,
+            allow_insecure: raw.allow_insecure,
+            flow: intern_flow(&raw.flow),
+            mux: raw.mux,
+            spider_x_root: false,
+            subscription_id: raw.subscription_id.as_deref().map(intern_sub_id),
+            extra: None,
+        };
+        node.set_method(raw.method);
+        node.set_alter_id(raw.alter_id);
+        node.set_vmess_security(raw.vmess_security);
+        node.set_service_name(raw.service_name);
+        node.set_alpn(raw.alpn);
+        node.set_spider_x(raw.spider_x);
+        node.set_encryption(raw.encryption);
+        node.set_obfs(raw.obfs);
+        node.set_obfs_password(raw.obfs_password);
+        node.set_hop_ports(raw.hop_ports);
+        node.set_private_key(raw.private_key);
+        node.set_peer_public_key(raw.peer_public_key);
+        node.set_local_v4(raw.local_v4);
+        node.set_local_v6(raw.local_v6);
+        node.set_reserved(raw.reserved);
+        node.set_mtu(raw.mtu);
+        node.set_keepalive(raw.keepalive);
+        node.set_pre_shared_key(raw.pre_shared_key);
+        if let Some(awg) = raw.awg {
+            if !awg.is_empty() {
+                node.set_awg(awg);
+            }
+        }
+        node.set_username(raw.username);
+        if must_keep_raw_link(node.protocol, &raw.raw_link) {
+            node.set_raw_link(raw.raw_link);
+        }
+        Ok(node)
     }
 }
 
@@ -312,6 +740,717 @@ const KNOWN_FINGERPRINTS: [&str; 11] = [
 ];
 
 impl ServerNode {
+    fn extra_mut(&mut self) -> &mut NodeExtra {
+        self.extra.get_or_insert_with(|| Box::new(NodeExtra::default()))
+    }
+
+    fn wg_mut(&mut self) -> &mut WgExtra {
+        self.extra_mut()
+            .wg
+            .get_or_insert_with(|| Box::new(WgExtra::default()))
+    }
+
+    fn hy2_mut(&mut self) -> &mut Hy2Extra {
+        self.extra_mut()
+            .hy2
+            .get_or_insert_with(|| Box::new(Hy2Extra::default()))
+    }
+
+    fn prune_extra(&mut self) {
+        if let Some(extra) = self.extra.as_mut() {
+            if extra.wg.as_ref().is_some_and(|w| w.is_default()) {
+                extra.wg = None;
+            }
+            if extra.hy2.as_ref().is_some_and(|h| h.is_empty()) {
+                extra.hy2 = None;
+            }
+            if extra.is_empty() {
+                self.extra = None;
+            }
+        }
+    }
+
+    pub fn method(&self) -> &str {
+        self.extra.as_deref().map_or("", |e| &e.method)
+    }
+
+    pub fn set_method(&mut self, value: impl Into<String>) {
+        let value = value.into();
+        if value.is_empty() {
+            if let Some(e) = self.extra.as_mut() {
+                e.method = Box::from("");
+                self.prune_extra();
+            }
+        } else {
+            self.extra_mut().method = value.into_boxed_str();
+        }
+    }
+
+    pub fn alter_id(&self) -> u16 {
+        self.extra.as_deref().map_or(0, |e| e.alter_id)
+    }
+
+    pub fn set_alter_id(&mut self, value: u16) {
+        if value == 0 {
+            if let Some(e) = self.extra.as_mut() {
+                e.alter_id = 0;
+                self.prune_extra();
+            }
+        } else {
+            self.extra_mut().alter_id = value;
+        }
+    }
+
+    pub fn vmess_security(&self) -> &str {
+        self.extra.as_deref().map_or("", |e| &e.vmess_security)
+    }
+
+    pub fn set_vmess_security(&mut self, value: impl Into<String>) {
+        let value = value.into();
+        if value.is_empty() || value.eq_ignore_ascii_case("auto") {
+            if let Some(e) = self.extra.as_mut() {
+                e.vmess_security = Box::from("");
+                self.prune_extra();
+            }
+        } else {
+            self.extra_mut().vmess_security = value.into_boxed_str();
+        }
+    }
+
+    pub fn service_name(&self) -> &str {
+        self.extra.as_deref().map_or("", |e| &e.service_name)
+    }
+
+    pub fn set_service_name(&mut self, value: impl Into<String>) {
+        let value = value.into();
+        if value.is_empty() {
+            if let Some(e) = self.extra.as_mut() {
+                e.service_name = Box::from("");
+                self.prune_extra();
+            }
+        } else {
+            self.extra_mut().service_name = value.into_boxed_str();
+        }
+    }
+
+    pub fn alpn(&self) -> &[String] {
+        self.extra.as_deref().map_or(&[], |e| &e.alpn)
+    }
+
+    pub fn set_alpn(&mut self, value: Vec<String>) {
+        if value.is_empty() {
+            if let Some(e) = self.extra.as_mut() {
+                e.alpn = Box::from([]);
+                self.prune_extra();
+            }
+        } else {
+            self.extra_mut().alpn = value.into_boxed_slice();
+        }
+    }
+
+    pub fn spider_x(&self) -> &str {
+        if self.spider_x_root {
+            "/"
+        } else {
+            self.extra.as_deref().map_or("", |e| &e.spider_x)
+        }
+    }
+
+    pub fn set_spider_x(&mut self, value: impl Into<String>) {
+        let value = value.into();
+        if value == "/" {
+            self.spider_x_root = true;
+            if let Some(e) = self.extra.as_mut() {
+                e.spider_x = Box::from("");
+                self.prune_extra();
+            }
+        } else if value.is_empty() {
+            self.spider_x_root = false;
+            if let Some(e) = self.extra.as_mut() {
+                e.spider_x = Box::from("");
+                self.prune_extra();
+            }
+        } else {
+            self.spider_x_root = false;
+            self.extra_mut().spider_x = value.into_boxed_str();
+        }
+    }
+
+    pub fn encryption(&self) -> &str {
+        self.extra.as_deref().map_or("", |e| &e.encryption)
+    }
+
+    pub fn set_encryption(&mut self, value: impl Into<String>) {
+        let value = value.into();
+        if value.is_empty() || value.eq_ignore_ascii_case("none") {
+            if let Some(e) = self.extra.as_mut() {
+                e.encryption = Box::from("");
+                self.prune_extra();
+            }
+        } else {
+            self.extra_mut().encryption = value.into_boxed_str();
+        }
+    }
+
+    pub fn obfs(&self) -> &str {
+        self.extra
+            .as_deref()
+            .and_then(|e| e.hy2.as_deref())
+            .map_or("", |h| h.obfs.as_str())
+    }
+
+    pub fn set_obfs(&mut self, value: impl Into<String>) {
+        let value = value.into();
+        if value.is_empty() {
+            if let Some(h) = self.extra.as_mut().and_then(|e| e.hy2.as_mut()) {
+                h.obfs.clear();
+                self.prune_extra();
+            }
+        } else {
+            self.hy2_mut().obfs = value;
+        }
+    }
+
+    pub fn obfs_password(&self) -> &str {
+        self.extra
+            .as_deref()
+            .and_then(|e| e.hy2.as_deref())
+            .map_or("", |h| h.obfs_password.as_str())
+    }
+
+    pub fn set_obfs_password(&mut self, value: impl Into<String>) {
+        let value = value.into();
+        if value.is_empty() {
+            if let Some(h) = self.extra.as_mut().and_then(|e| e.hy2.as_mut()) {
+                h.obfs_password.clear();
+                self.prune_extra();
+            }
+        } else {
+            self.hy2_mut().obfs_password = value;
+        }
+    }
+
+    pub fn hop_ports(&self) -> &[String] {
+        self.extra
+            .as_deref()
+            .and_then(|e| e.hy2.as_deref())
+            .map_or(&[], |h| h.hop_ports.as_slice())
+    }
+
+    pub fn set_hop_ports(&mut self, value: Vec<String>) {
+        if value.is_empty() {
+            if let Some(h) = self.extra.as_mut().and_then(|e| e.hy2.as_mut()) {
+                h.hop_ports.clear();
+                self.prune_extra();
+            }
+        } else {
+            self.hy2_mut().hop_ports = value;
+        }
+    }
+
+    pub fn private_key(&self) -> &str {
+        self.extra
+            .as_deref()
+            .and_then(|e| e.wg.as_deref())
+            .map_or("", |w| w.private_key.as_str())
+    }
+
+    pub fn set_private_key(&mut self, value: impl Into<String>) {
+        let value = value.into();
+        if value.is_empty() {
+            if let Some(w) = self.extra.as_mut().and_then(|e| e.wg.as_mut()) {
+                w.private_key.clear();
+                self.prune_extra();
+            }
+        } else {
+            self.wg_mut().private_key = value;
+        }
+    }
+
+    pub fn peer_public_key(&self) -> &str {
+        self.extra
+            .as_deref()
+            .and_then(|e| e.wg.as_deref())
+            .map_or("", |w| w.peer_public_key.as_str())
+    }
+
+    pub fn set_peer_public_key(&mut self, value: impl Into<String>) {
+        let value = value.into();
+        if value.is_empty() {
+            if let Some(w) = self.extra.as_mut().and_then(|e| e.wg.as_mut()) {
+                w.peer_public_key.clear();
+                self.prune_extra();
+            }
+        } else {
+            self.wg_mut().peer_public_key = value;
+        }
+    }
+
+    pub fn local_v4(&self) -> &str {
+        self.extra
+            .as_deref()
+            .and_then(|e| e.wg.as_deref())
+            .map_or("", |w| w.local_v4.as_str())
+    }
+
+    pub fn set_local_v4(&mut self, value: impl Into<String>) {
+        let value = value.into();
+        if value.is_empty() {
+            if let Some(w) = self.extra.as_mut().and_then(|e| e.wg.as_mut()) {
+                w.local_v4.clear();
+                self.prune_extra();
+            }
+        } else {
+            self.wg_mut().local_v4 = value;
+        }
+    }
+
+    pub fn local_v6(&self) -> &str {
+        self.extra
+            .as_deref()
+            .and_then(|e| e.wg.as_deref())
+            .map_or("", |w| w.local_v6.as_str())
+    }
+
+    pub fn set_local_v6(&mut self, value: impl Into<String>) {
+        let value = value.into();
+        if value.is_empty() {
+            if let Some(w) = self.extra.as_mut().and_then(|e| e.wg.as_mut()) {
+                w.local_v6.clear();
+                self.prune_extra();
+            }
+        } else {
+            self.wg_mut().local_v6 = value;
+        }
+    }
+
+    pub fn reserved(&self) -> &[u8] {
+        self.extra
+            .as_deref()
+            .and_then(|e| e.wg.as_deref())
+            .map_or(&[], |w| w.reserved.as_slice())
+    }
+
+    pub fn set_reserved(&mut self, value: Vec<u8>) {
+        if value.is_empty() {
+            if let Some(w) = self.extra.as_mut().and_then(|e| e.wg.as_mut()) {
+                w.reserved.clear();
+                self.prune_extra();
+            }
+        } else {
+            self.wg_mut().reserved = value;
+        }
+    }
+
+    pub fn mtu(&self) -> u16 {
+        self.extra
+            .as_deref()
+            .and_then(|e| e.wg.as_deref())
+            .map_or(1280, |w| w.mtu)
+    }
+
+    pub fn set_mtu(&mut self, value: u16) {
+        if value == 1280 {
+            if let Some(w) = self.extra.as_mut().and_then(|e| e.wg.as_mut()) {
+                w.mtu = 1280;
+                self.prune_extra();
+            }
+        } else {
+            self.wg_mut().mtu = value;
+        }
+    }
+
+    pub fn keepalive(&self) -> u16 {
+        self.extra
+            .as_deref()
+            .and_then(|e| e.wg.as_deref())
+            .map_or(30, |w| w.keepalive)
+    }
+
+    pub fn set_keepalive(&mut self, value: u16) {
+        if value == 30 {
+            if let Some(w) = self.extra.as_mut().and_then(|e| e.wg.as_mut()) {
+                w.keepalive = 30;
+                self.prune_extra();
+            }
+        } else {
+            self.wg_mut().keepalive = value;
+        }
+    }
+
+    pub fn pre_shared_key(&self) -> &str {
+        self.extra
+            .as_deref()
+            .and_then(|e| e.wg.as_deref())
+            .map_or("", |w| w.pre_shared_key.as_str())
+    }
+
+    pub fn set_pre_shared_key(&mut self, value: impl Into<String>) {
+        let value = value.into();
+        if value.is_empty() {
+            if let Some(w) = self.extra.as_mut().and_then(|e| e.wg.as_mut()) {
+                w.pre_shared_key.clear();
+                self.prune_extra();
+            }
+        } else {
+            self.wg_mut().pre_shared_key = value;
+        }
+    }
+
+    pub fn awg(&self) -> &AwgParams {
+        match self.extra.as_deref().and_then(|e| e.wg.as_deref()) {
+            Some(w) => &w.awg,
+            None => empty_awg_ref(),
+        }
+    }
+
+    pub fn set_awg(&mut self, value: Arc<AwgParams>) {
+        if value.is_empty() {
+            if let Some(w) = self.extra.as_mut().and_then(|e| e.wg.as_mut()) {
+                w.awg = empty_awg();
+                self.prune_extra();
+            }
+        } else {
+            self.wg_mut().awg = value;
+        }
+    }
+
+    pub fn awg_mut(&mut self) -> &mut AwgParams {
+        Arc::make_mut(&mut self.wg_mut().awg)
+    }
+
+    pub fn username(&self) -> &str {
+        self.extra.as_deref().map_or("", |e| &e.username)
+    }
+
+    pub fn set_username(&mut self, value: impl Into<String>) {
+        let value = value.into();
+        if value.is_empty() {
+            if let Some(e) = self.extra.as_mut() {
+                e.username = Box::from("");
+                self.prune_extra();
+            }
+        } else {
+            self.extra_mut().username = value.into_boxed_str();
+        }
+    }
+
+    pub fn raw_link(&self) -> &str {
+        self.extra.as_deref().map_or("", |e| &e.raw_link)
+    }
+
+    pub fn set_raw_link(&mut self, value: impl Into<String>) {
+        let value = value.into();
+        if value.is_empty() {
+            if let Some(e) = self.extra.as_mut() {
+                e.raw_link = Box::from("");
+                self.prune_extra();
+            }
+        } else {
+            self.extra_mut().raw_link = value.into_boxed_str();
+        }
+    }
+
+    /// Shareable URI or verbatim source config for "Copy link".
+    ///
+    /// Standard URI protocols (`vless://`, `vmess://`, `trojan://`, `ss://`,
+    /// `hysteria2://`, `tuic://`, `veil://`, `warp://`, `wireguard://`) do not
+    /// keep their raw link in RAM and are reconstructed on demand here;
+    /// `.conf`, `vpn://` and MASQUE JSON nodes return their stored `raw_link`.
+    pub fn share_link(&self) -> String {
+        if !self.raw_link().is_empty() {
+            return self.raw_link().to_string();
+        }
+        let enc = |s: &str| utf8_percent_encode(s, URI_ENCODE_SET).to_string();
+        let hostport = |addr: &str, port: u16| -> String {
+            if addr.contains(':') && !addr.starts_with('[') {
+                format!("[{addr}]:{port}")
+            } else {
+                format!("{addr}:{port}")
+            }
+        };
+        let push_common_params = |params: &mut Vec<(String, String)>, include_encryption: bool| {
+            params.push(("type".into(), self.network.as_xray().into()));
+            if include_encryption {
+                let enc_val = if self.encryption().is_empty() {
+                    "none"
+                } else {
+                    self.encryption()
+                };
+                params.push(("encryption".into(), enc_val.into()));
+            }
+            let sec = match self.security {
+                Security::None => "none",
+                Security::Tls => "tls",
+                Security::Reality => "reality",
+            };
+            params.push(("security".into(), sec.into()));
+            if !self.sni.is_empty() {
+                params.push(("sni".into(), self.sni.clone()));
+            }
+            if !self.fingerprint.is_empty() {
+                params.push(("fp".into(), self.fingerprint.to_string()));
+            }
+            if !self.public_key.is_empty() {
+                params.push(("pbk".into(), self.public_key.clone()));
+            }
+            if !self.short_id.is_empty() {
+                params.push(("sid".into(), self.short_id.clone()));
+            }
+            if !self.spider_x().is_empty() {
+                params.push(("spx".into(), self.spider_x().to_string()));
+            }
+            if !self.flow.is_empty() {
+                params.push(("flow".into(), self.flow.to_string()));
+            }
+            if !self.path.is_empty() {
+                params.push(("path".into(), self.path.clone()));
+            }
+            if !self.host.is_empty() {
+                params.push(("host".into(), self.host.clone()));
+            }
+            if !self.service_name().is_empty() {
+                params.push(("serviceName".into(), self.service_name().to_string()));
+            }
+            if !self.alpn().is_empty() {
+                params.push(("alpn".into(), self.alpn().join(",")));
+            }
+            if self.allow_insecure {
+                params.push(("allowInsecure".into(), "1".into()));
+            }
+        };
+        let format_query = |params: Vec<(String, String)>| -> String {
+            if params.is_empty() {
+                return String::new();
+            }
+            let mut out = String::from("?");
+            for (i, (k, v)) in params.into_iter().enumerate() {
+                if i > 0 {
+                    out.push('&');
+                }
+                out.push_str(&k);
+                out.push('=');
+                out.push_str(&enc(&v));
+            }
+            out
+        };
+        let frag = if self.name.is_empty() {
+            String::new()
+        } else {
+            format!("#{}", enc(&self.name))
+        };
+
+        match self.protocol {
+            Protocol::Vless => {
+                if self.address.is_empty() || self.uuid.is_empty() {
+                    return String::new();
+                }
+                let mut params = Vec::new();
+                push_common_params(&mut params, true);
+                format!(
+                    "vless://{}@{}{}{}",
+                    enc(&self.uuid),
+                    hostport(&self.address, self.port),
+                    format_query(params),
+                    frag
+                )
+            }
+            Protocol::Trojan => {
+                if self.address.is_empty() || self.password.is_empty() {
+                    return String::new();
+                }
+                let mut params = Vec::new();
+                push_common_params(&mut params, false);
+                format!(
+                    "trojan://{}@{}{}{}",
+                    enc(&self.password),
+                    hostport(&self.address, self.port),
+                    format_query(params),
+                    frag
+                )
+            }
+            Protocol::Vmess => {
+                if self.address.is_empty() || self.uuid.is_empty() {
+                    return String::new();
+                }
+                let mut obj = Map::new();
+                obj.insert("v".into(), json!("2"));
+                obj.insert("ps".into(), json!(self.name));
+                obj.insert("add".into(), json!(self.address));
+                obj.insert("port".into(), json!(self.port));
+                obj.insert("id".into(), json!(self.uuid));
+                obj.insert("aid".into(), json!(self.alter_id()));
+                obj.insert(
+                    "scy".into(),
+                    json!(if self.vmess_security().is_empty() {
+                        "auto"
+                    } else {
+                        self.vmess_security()
+                    }),
+                );
+                obj.insert("net".into(), json!(self.network.as_xray()));
+                obj.insert("type".into(), json!("none"));
+                if !self.host.is_empty() {
+                    obj.insert("host".into(), json!(self.host));
+                }
+                if !self.path.is_empty() {
+                    obj.insert("path".into(), json!(self.path));
+                } else if !self.service_name().is_empty() {
+                    obj.insert("path".into(), json!(self.service_name()));
+                }
+                if self.security == Security::Tls {
+                    obj.insert("tls".into(), json!("tls"));
+                }
+                if !self.sni.is_empty() {
+                    obj.insert("sni".into(), json!(self.sni));
+                }
+                if !self.alpn().is_empty() {
+                    obj.insert("alpn".into(), json!(self.alpn().join(",")));
+                }
+                if !self.fingerprint.is_empty() {
+                    obj.insert("fp".into(), json!(self.fingerprint.as_ref()));
+                }
+                let payload = Value::Object(obj).to_string();
+                format!("vmess://{}", STANDARD_NO_PAD.encode(payload))
+            }
+            Protocol::Shadowsocks => {
+                if self.address.is_empty() || self.method().is_empty() {
+                    return String::new();
+                }
+                let creds = URL_SAFE_NO_PAD.encode(format!("{}:{}", self.method(), self.password));
+                format!("ss://{creds}@{}{frag}", hostport(&self.address, self.port))
+            }
+            Protocol::Hysteria2 => {
+                if self.address.is_empty() {
+                    return String::new();
+                }
+                let mut params = Vec::new();
+                if !self.sni.is_empty() {
+                    params.push(("sni".into(), self.sni.clone()));
+                }
+                if self.allow_insecure {
+                    params.push(("insecure".into(), "1".into()));
+                }
+                if !self.alpn().is_empty() {
+                    params.push(("alpn".into(), self.alpn().join(",")));
+                }
+                if !self.obfs().is_empty() {
+                    params.push(("obfs".into(), self.obfs().to_string()));
+                }
+                if !self.obfs_password().is_empty() {
+                    params.push(("obfs-password".into(), self.obfs_password().to_string()));
+                }
+                if !self.hop_ports().is_empty() {
+                    let mport = self
+                        .hop_ports()
+                        .iter()
+                        .map(|r| r.replace(':', "-"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    params.push(("mport".into(), mport));
+                }
+                format!(
+                    "hysteria2://{}@{}{}{}",
+                    enc(&self.password),
+                    hostport(&self.address, self.port),
+                    format_query(params),
+                    frag
+                )
+            }
+            Protocol::Tuic => {
+                if self.address.is_empty() {
+                    return String::new();
+                }
+                let mut params = Vec::new();
+                if !self.sni.is_empty() {
+                    params.push(("sni".into(), self.sni.clone()));
+                }
+                if self.allow_insecure {
+                    params.push(("allow_insecure".into(), "1".into()));
+                }
+                if !self.alpn().is_empty() {
+                    params.push(("alpn".into(), self.alpn().join(",")));
+                }
+                format!(
+                    "tuic://{}:{}@{}{}{}",
+                    enc(&self.uuid),
+                    enc(&self.password),
+                    hostport(&self.address, self.port),
+                    format_query(params),
+                    frag
+                )
+            }
+            Protocol::Veil => {
+                if self.address.is_empty() || self.password.is_empty() {
+                    return String::new();
+                }
+                let mut params = Vec::new();
+                params.push(("path".into(), self.path.clone()));
+                if !self.sni.is_empty() {
+                    params.push(("sni".into(), self.sni.clone()));
+                }
+                if !self.fingerprint.is_empty() {
+                    params.push(("fp".into(), self.fingerprint.to_string()));
+                }
+                if self.allow_insecure {
+                    params.push(("insecure".into(), "1".into()));
+                }
+                format!(
+                    "veil://{}@{}{}{}",
+                    enc(&self.password),
+                    hostport(&self.address, self.port),
+                    format_query(params),
+                    frag
+                )
+            }
+            Protocol::Wireguard => {
+                if self.private_key().is_empty() {
+                    if self.address.is_empty() {
+                        format!("warp://auto{frag}")
+                    } else {
+                        format!("warp://{}{frag}", hostport(&self.address, self.port))
+                    }
+                } else {
+                    let mut params = Vec::new();
+                    params.push(("publickey".into(), self.peer_public_key().to_string()));
+                    let mut addrs = Vec::new();
+                    if !self.local_v4().is_empty() {
+                        addrs.push(with_prefix(self.local_v4(), 32));
+                    }
+                    if !self.local_v6().is_empty() {
+                        addrs.push(with_prefix(self.local_v6(), 128));
+                    }
+                    if !addrs.is_empty() {
+                        params.push(("address".into(), addrs.join(",")));
+                    }
+                    if !self.reserved().is_empty() {
+                        let r = self
+                            .reserved()
+                            .iter()
+                            .map(|b| b.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        params.push(("reserved".into(), r));
+                    }
+                    if self.mtu() != 1280 {
+                        params.push(("mtu".into(), self.mtu().to_string()));
+                    }
+                    if self.keepalive() != 30 {
+                        params.push(("keepalive".into(), self.keepalive().to_string()));
+                    }
+                    format!(
+                        "wireguard://{}@{}{}{}",
+                        enc(self.private_key()),
+                        hostport(&self.address, self.port),
+                        format_query(params),
+                        frag
+                    )
+                }
+            }
+            Protocol::Amneziawg | Protocol::Masque => String::new(),
+        }
+    }
+
     /// Whether this node can only be carried by the Xray engine.
     ///
     /// Three features force it: VLESS Encryption, which sing-box does not
@@ -324,8 +1463,8 @@ impl ServerNode {
         if self.is_endpoint() {
             return false;
         }
-        let encrypted = !self.encryption.is_empty()
-            && !self.encryption.eq_ignore_ascii_case("none");
+        let enc = self.encryption();
+        let encrypted = !enc.is_empty() && !enc.eq_ignore_ascii_case("none");
         (self.protocol == Protocol::Vless && encrypted)
             || self.network == Network::Xhttp
             || self.protocol == Protocol::Masque
@@ -374,11 +1513,11 @@ impl ServerNode {
         let credential = match self.protocol {
             // Every client of one AmneziaWG server shares its address and port;
             // only the client's own key tells two of them apart.
-            Protocol::Amneziawg => self.private_key.clone(),
+            Protocol::Amneziawg => Cow::Borrowed(self.private_key()),
             // A MASQUE client is its user; the password alone may repeat.
-            Protocol::Masque => format!("{}:{}", self.username, self.password),
-            _ if self.uuid.is_empty() => self.password.clone(),
-            _ => self.uuid.clone(),
+            Protocol::Masque => Cow::Owned(format!("{}:{}", self.username(), self.password)),
+            _ if self.uuid.is_empty() => Cow::Borrowed(self.password.as_str()),
+            _ => Cow::Borrowed(self.uuid.as_str()),
         };
         format!(
             "{}|{}|{}|{}|{}",
@@ -425,13 +1564,13 @@ impl ServerNode {
         if self.allow_insecure {
             tls.insert("insecure".into(), json!(true));
         }
-        if !self.alpn.is_empty() {
-            tls.insert("alpn".into(), json!(self.alpn));
+        if !self.alpn().is_empty() {
+            tls.insert("alpn".into(), json!(self.alpn()));
         }
-        if KNOWN_FINGERPRINTS.contains(&self.fingerprint.as_str()) {
+        if KNOWN_FINGERPRINTS.contains(&self.fingerprint.as_ref()) {
             tls.insert(
                 "utls".into(),
-                json!({ "enabled": true, "fingerprint": self.fingerprint }),
+                json!({ "enabled": true, "fingerprint": self.fingerprint.as_ref() }),
             );
         }
         if self.security == Security::Reality && !self.public_key.is_empty() {
@@ -482,10 +1621,10 @@ impl ServerNode {
                 Some(Value::Object(t))
             }
             Network::Grpc => {
-                let name = if self.service_name.is_empty() {
+                let name = if self.service_name().is_empty() {
                     self.path.trim_start_matches('/').to_string()
                 } else {
-                    self.service_name.clone()
+                    self.service_name().to_string()
                 };
                 Some(json!({ "type": "grpc", "service_name": name }))
             }
@@ -554,11 +1693,12 @@ impl ServerNode {
         match self.protocol {
             Protocol::Vless => {
                 o.insert("uuid".into(), json!(self.uuid));
+                let enc = self.encryption();
                 let has_enc = aura_native
-                    && !self.encryption.is_empty()
-                    && !self.encryption.eq_ignore_ascii_case("none");
+                    && !enc.is_empty()
+                    && !enc.eq_ignore_ascii_case("none");
                 if has_enc {
-                    o.insert("encryption".into(), json!(self.encryption));
+                    o.insert("encryption".into(), json!(enc));
                 }
                 // `flow` is only meaningful over TLS/REALITY or VLESS Encryption.
                 if self.security != Security::None || has_enc {
@@ -570,11 +1710,11 @@ impl ServerNode {
             }
             Protocol::Vmess => {
                 o.insert("uuid".into(), json!(self.uuid));
-                o.insert("alter_id".into(), json!(self.alter_id));
+                o.insert("alter_id".into(), json!(self.alter_id()));
                 // Шифрование VMess выбирает клиент, сервер примет любое, а
                 // незнакомое sing-box слово (`"null"` из публичных списков,
                 // `AUTO`) отвергло бы весь документ. Так что всё прочее — auto.
-                let sec = self.vmess_security.trim().to_ascii_lowercase();
+                let sec = self.vmess_security().trim().to_ascii_lowercase();
                 let sec = if VMESS_SECURITIES.contains(&sec.as_str()) {
                     sec.as_str()
                 } else {
@@ -587,22 +1727,23 @@ impl ServerNode {
                 o.insert("password".into(), json!(self.password));
             }
             Protocol::Shadowsocks => {
-                let method = ss_method(&self.method).unwrap_or(&self.method);
+                let raw_method = self.method();
+                let method = ss_method(raw_method).unwrap_or(raw_method);
                 o.insert("method".into(), json!(method));
                 o.insert("password".into(), json!(self.password));
             }
             Protocol::Hysteria2 => {
                 o.insert("password".into(), json!(self.password));
-                if !self.obfs.is_empty() {
+                if !self.obfs().is_empty() {
                     o.insert(
                         "obfs".into(),
-                        json!({ "type": self.obfs, "password": self.obfs_password }),
+                        json!({ "type": self.obfs(), "password": self.obfs_password() }),
                     );
                 }
-                if !self.hop_ports.is_empty() {
+                if !self.hop_ports().is_empty() {
                     // `server_port` остаётся: первый удар идёт по основному
                     // порту, диапазоны — для прыжков.
-                    o.insert("server_ports".into(), json!(self.hop_ports));
+                    o.insert("server_ports".into(), json!(self.hop_ports()));
                 }
             }
             Protocol::Tuic => {
@@ -622,8 +1763,8 @@ impl ServerNode {
                     if !self.host.is_empty() {
                         o.insert("host".into(), json!(self.host));
                     }
-                    if !self.username.is_empty() {
-                        o.insert("username".into(), json!(self.username));
+                    if !self.username().is_empty() {
+                        o.insert("username".into(), json!(self.username()));
                     }
                     if !self.password.is_empty() {
                         o.insert("password".into(), json!(self.password));
@@ -678,41 +1819,41 @@ impl ServerNode {
         let mut e = Map::new();
         e.insert("type".into(), json!("wireguard"));
         e.insert("tag".into(), json!(tag));
-        e.insert("mtu".into(), json!(self.mtu));
+        e.insert("mtu".into(), json!(self.mtu()));
 
         // A WireGuard client owns exactly the addresses it was handed, so each
         // one is a host route rather than a subnet.
         let mut addresses: Vec<String> = Vec::new();
-        if !self.local_v4.is_empty() {
-            addresses.push(with_prefix(&self.local_v4, 32));
+        if !self.local_v4().is_empty() {
+            addresses.push(with_prefix(self.local_v4(), 32));
         }
-        if !self.local_v6.is_empty() {
-            addresses.push(with_prefix(&self.local_v6, 128));
+        if !self.local_v6().is_empty() {
+            addresses.push(with_prefix(self.local_v6(), 128));
         }
         e.insert("address".into(), json!(addresses));
-        e.insert("private_key".into(), json!(self.private_key));
+        e.insert("private_key".into(), json!(self.private_key()));
 
         let mut peer = Map::new();
         peer.insert("address".into(), json!(self.address));
         peer.insert("port".into(), json!(self.port));
-        peer.insert("public_key".into(), json!(self.peer_public_key));
+        peer.insert("public_key".into(), json!(self.peer_public_key()));
         // Everything goes through the tunnel: this endpoint is either the exit
         // itself or the layer wrapped around one.
         peer.insert("allowed_ips".into(), json!(["0.0.0.0/0", "::/0"]));
-        if !self.pre_shared_key.is_empty() {
-            peer.insert("pre_shared_key".into(), json!(self.pre_shared_key));
+        if !self.pre_shared_key().is_empty() {
+            peer.insert("pre_shared_key".into(), json!(self.pre_shared_key()));
         }
-        if !self.reserved.is_empty() {
-            peer.insert("reserved".into(), json!(self.reserved));
+        if !self.reserved().is_empty() {
+            peer.insert("reserved".into(), json!(self.reserved()));
         }
         let awg = self.needs_awg_core();
-        if awg && !self.awg.keepalive_range.is_empty() {
+        if awg && !self.awg().keepalive_range.is_empty() {
             peer.insert(
                 "persistent_keepalive_interval".into(),
-                awg_value(&self.awg.keepalive_range),
+                awg_value(&self.awg().keepalive_range),
             );
-        } else if self.keepalive > 0 {
-            peer.insert("persistent_keepalive_interval".into(), json!(self.keepalive));
+        } else if self.keepalive() > 0 {
+            peer.insert("persistent_keepalive_interval".into(), json!(self.keepalive()));
         }
         e.insert("peers".into(), json!([Value::Object(peer)]));
 
@@ -734,7 +1875,7 @@ impl ServerNode {
     /// (none of them belongs to a peer). Unset values are left out rather than
     /// written as zeros: absent is what the core takes for "WireGuard's own".
     fn insert_awg_fields(&self, e: &mut Map<String, Value>) {
-        let a = &self.awg;
+        let a = self.awg();
         for (key, value) in [
             ("jc", a.jc),
             ("jmin", a.jmin),
@@ -927,13 +2068,16 @@ mod tests {
 
     #[test]
     fn an_unknown_vmess_security_becomes_auto() {
-        let node = |scy: &str| ServerNode {
-            protocol: Protocol::Vmess,
-            address: "1.2.3.4".into(),
-            port: 443,
-            uuid: "u".into(),
-            vmess_security: scy.into(),
-            ..Default::default()
+        let node = |scy: &str| {
+            let mut n = ServerNode {
+                protocol: Protocol::Vmess,
+                address: "1.2.3.4".into(),
+                port: 443,
+                uuid: "u".into(),
+                ..Default::default()
+            };
+            n.set_vmess_security(scy);
+            n
         };
         let sec = |scy: &str| node(scy).to_outbound("t", "dns")["security"].clone();
         assert_eq!(sec("null"), "auto");
@@ -989,11 +2133,11 @@ mod tests {
     #[test]
     fn only_the_encryption_layer_is_negotiable() {
         // Encryption can be dropped: the server still speaks classic VLESS.
-        let encrypted = ServerNode {
+        let mut encrypted = ServerNode {
             protocol: Protocol::Vless,
-            encryption: "mlkem768x25519plus.native.0rtt.KEY".into(),
             ..Default::default()
         };
+        encrypted.set_encryption("mlkem768x25519plus.native.0rtt.KEY");
         assert!(encrypted.can_fall_back_to_singbox());
 
         // XHTTP is the transport itself; there is nothing to fall back to.
@@ -1010,16 +2154,16 @@ mod tests {
 
     #[test]
     fn hysteria2_outbound_carries_obfs_and_hop_ports() {
-        let node = ServerNode {
+        let mut node = ServerNode {
             protocol: Protocol::Hysteria2,
             address: "1.2.3.4".into(),
             port: 443,
             password: "p".into(),
-            obfs: "salamander".into(),
-            obfs_password: "rain".into(),
-            hop_ports: vec!["20000:50000".into()],
             ..Default::default()
         };
+        node.set_obfs("salamander");
+        node.set_obfs_password("rain");
+        node.set_hop_ports(vec!["20000:50000".into()]);
         let out = node.to_outbound("t", "dns-direct");
         assert_eq!(out["obfs"]["type"], json!("salamander"));
         assert_eq!(out["obfs"]["password"], json!("rain"));
@@ -1050,7 +2194,7 @@ mod tests {
         let with = |flow: &str| ServerNode {
             protocol: Protocol::Vless,
             security: Security::Tls,
-            flow: flow.into(),
+            flow: intern_flow(flow),
             ..Default::default()
         };
         let out = |flow: &str| with(flow).to_outbound("t", "").get("flow").cloned();
@@ -1073,17 +2217,17 @@ mod tests {
 
     #[test]
     fn a_wireguard_endpoint_carries_host_routes_and_the_warp_tag() {
-        let node = ServerNode {
+        let mut node = ServerNode {
             protocol: Protocol::Wireguard,
             address: "162.159.192.1".into(),
             port: 2408,
-            private_key: "priv".into(),
-            peer_public_key: "peer".into(),
-            local_v4: "172.16.0.2".into(),
-            local_v6: "2606:4700:110::2".into(),
-            reserved: vec![189, 239, 196],
             ..Default::default()
         };
+        node.set_private_key("priv");
+        node.set_peer_public_key("peer");
+        node.set_local_v4("172.16.0.2");
+        node.set_local_v6("2606:4700:110::2");
+        node.set_reserved(vec![189, 239, 196]);
         let out = node.to_endpoint("warp", "dns-direct", None);
 
         assert_eq!(out["type"], json!("wireguard"));
@@ -1100,11 +2244,11 @@ mod tests {
 
     #[test]
     fn a_detour_turns_the_endpoint_into_a_layer() {
-        let node = ServerNode {
+        let mut node = ServerNode {
             protocol: Protocol::Wireguard,
-            local_v4: "172.16.0.2".into(),
             ..Default::default()
         };
+        node.set_local_v4("172.16.0.2");
         let out = node.to_endpoint("warp-layer", "", Some("proxy"));
         assert_eq!(out["detour"], json!("proxy"));
         // Пустой resolver не выдумывает ключ: у sing-box отсутствие поля само
@@ -1116,12 +2260,12 @@ mod tests {
     fn a_plain_wireguard_peer_carries_no_reserved_bytes() {
         // Пустой `reserved` пропускается: WARP-метка есть не у всякого пира, а
         // массив неверной длины ядро отвергает вместе со всем документом.
-        let node = ServerNode {
+        let mut node = ServerNode {
             protocol: Protocol::Wireguard,
-            local_v4: "10.0.0.2".into(),
-            keepalive: 0,
             ..Default::default()
         };
+        node.set_local_v4("10.0.0.2");
+        node.set_keepalive(0);
         let out = node.to_endpoint("wg", "", None);
         assert!(out["peers"][0].get("reserved").is_none());
         assert!(out["peers"][0].get("persistent_keepalive_interval").is_none());
@@ -1134,17 +2278,20 @@ mod tests {
     }
 
     fn awg_node() -> ServerNode {
-        ServerNode {
+        let mut node = ServerNode {
             protocol: Protocol::Amneziawg,
             address: "203.0.113.9".into(),
             port: 51820,
-            private_key: "priv".into(),
-            peer_public_key: "peer".into(),
-            pre_shared_key: "psk".into(),
-            local_v4: "10.8.1.2".into(),
-            mtu: 1376,
-            keepalive: 25,
-            awg: AwgParams {
+            ..Default::default()
+        };
+        node.set_private_key("priv");
+        node.set_peer_public_key("peer");
+        node.set_pre_shared_key("psk");
+        node.set_local_v4("10.8.1.2");
+        node.set_mtu(1376);
+        node.set_keepalive(25);
+        node.set_awg(
+            AwgParams {
                 jc: 4,
                 jmin: 65,
                 jmax: 220,
@@ -1164,9 +2311,10 @@ mod tests {
                 random_trailers: true,
                 disable_cookies: true,
                 ..Default::default()
-            }.into(),
-            ..Default::default()
-        }
+            }
+            .into(),
+        );
+        node
     }
 
     #[test]
@@ -1200,7 +2348,7 @@ mod tests {
     #[test]
     fn an_amneziawg_keepalive_range_reaches_the_peer_as_a_range() {
         let mut node = awg_node();
-        Arc::make_mut(&mut node.awg).keepalive_range = "15-25".into();
+        node.awg_mut().keepalive_range = "15-25".into();
         let out = node.to_endpoint("awg", "", None);
         assert_eq!(out["peers"][0]["persistent_keepalive_interval"], json!("15-25"));
     }
@@ -1221,12 +2369,12 @@ mod tests {
 
     #[test]
     fn masque_always_goes_to_xray_and_has_nothing_to_fall_back_to() {
-        let node = ServerNode {
+        let mut node = ServerNode {
             protocol: Protocol::Masque,
-            username: "ivy@example.test".into(),
             password: "pw".into(),
             ..Default::default()
         };
+        node.set_username("ivy@example.test");
         assert!(node.needs_xray());
         assert!(!node.can_fall_back_to_singbox());
         assert!(!node.is_endpoint());
@@ -1237,17 +2385,19 @@ mod tests {
         // Адрес и порт у всех клиентов сервера общие: без ключа или
         // пользователя в отпечатке второй клиент считался бы дубликатом.
         let a = awg_node();
-        let b = ServerNode { private_key: "other".into(), ..awg_node() };
+        let mut b = awg_node();
+        b.set_private_key("other");
         assert_ne!(a.fingerprint_key(), b.fingerprint_key());
 
-        let ivy = ServerNode {
+        let mut ivy = ServerNode {
             protocol: Protocol::Masque,
             address: "h".into(),
-            username: "ivy".into(),
             password: "same".into(),
             ..Default::default()
         };
-        let joe = ServerNode { username: "joe".into(), ..ivy.clone() };
+        ivy.set_username("ivy");
+        let mut joe = ivy.clone();
+        joe.set_username("joe");
         assert_ne!(ivy.fingerprint_key(), joe.fingerprint_key());
     }
 
@@ -1259,20 +2409,70 @@ mod tests {
         assert_eq!(awg["awg"]["h3"], json!("1345678901-1345679901"));
         // И обратно: узел переживает сохранение целиком.
         let back: ServerNode = serde_json::from_value(awg).unwrap();
-        assert_eq!(back.awg, awg_node().awg);
+        assert_eq!(back.awg(), awg_node().awg());
     }
 
     #[test]
     fn an_endpoint_never_goes_to_the_second_engine() {
         // У endpoint нет ни транспорта, ни TLS-слоя, так что ни одна причина
         // уйти в Xray к нему не относится — что бы ни лежало в файле.
-        let node = ServerNode {
+        let mut node = ServerNode {
             protocol: Protocol::Wireguard,
             network: Network::Xhttp,
-            encryption: "mlkem768x25519plus.native.0rtt.KEY".into(),
             ..Default::default()
         };
+        node.set_encryption("mlkem768x25519plus.native.0rtt.KEY");
         assert!(node.is_endpoint());
         assert!(!node.needs_xray());
+    }
+
+    #[test]
+    fn compact_server_node_size_and_json_compat() {
+        assert!(
+            std::mem::size_of::<ServerNode>() <= 336,
+            "ServerNode grew to {} bytes",
+            std::mem::size_of::<ServerNode>()
+        );
+        // Legacy flat JSON with empty fields and rawLink deserializes cleanly
+        // without allocating `extra` and interns subscription_id + fingerprint.
+        let legacy = json!({
+            "id": "n1",
+            "name": "Frankfurt",
+            "protocol": "vless",
+            "address": "1.2.3.4",
+            "port": 443,
+            "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
+            "network": "tcp",
+            "host": "www.microsoft.com",
+            "security": "reality",
+            "sni": "www.microsoft.com",
+            "fingerprint": "chrome",
+            "publicKey": "PUBKEY",
+            "shortId": "ab12",
+            "flow": "xtls-rprx-vision",
+            "spiderX": "/",
+            "mtu": 1280,
+            "keepalive": 30,
+            "subscriptionId": "free",
+            "rawLink": "vless://b831381d-6324-4d53-ad4f-8cda48b30811@1.2.3.4:443?security=reality#Frankfurt"
+        });
+        let a: ServerNode = serde_json::from_value(legacy.clone()).unwrap();
+        let b: ServerNode = serde_json::from_value(legacy).unwrap();
+        assert!(a.extra.is_none(), "standard VLESS Reality with spx=/ should not allocate extra");
+        assert_eq!(a.spider_x(), "/");
+        assert!(a.host.is_empty(), "TCP node drops redundant sni copy in host");
+        assert!(a.raw_link().is_empty(), "standard VLESS drops stored raw_link");
+        assert!(matches!(a.fingerprint, Cow::Borrowed("chrome")));
+        assert!(matches!(a.flow, Cow::Borrowed("xtls-rprx-vision")));
+        assert!(Arc::ptr_eq(
+            a.subscription_id.as_ref().unwrap(),
+            b.subscription_id.as_ref().unwrap()
+        ));
+        let compact = serde_json::to_value(&a).unwrap();
+        assert!(compact.get("rawLink").is_none());
+        assert!(compact.get("mtu").is_none());
+        assert!(compact.get("keepalive").is_none());
+        assert_eq!(compact["spiderX"], json!("/"));
+        assert!(a.share_link().starts_with("vless://"));
     }
 }

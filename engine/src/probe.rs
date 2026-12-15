@@ -103,8 +103,19 @@ pub async fn measure(
     timeout_ms: u32,
     warm: bool,
 ) -> io::Result<u32> {
-    let url = parse_url(url).ok_or_else(|| other("замер: неверный адрес"))?;
     let (leaf, _) = ctx.outbounds.leaf(tag).ok_or_else(|| other(format!("нет исходящего {tag}")))?;
+    measure_outbound(leaf, url, timeout_ms, warm).await
+}
+
+/// Замер задержки конкретного исходящего (в том числе временного, не
+/// зарегистрированного в `Outbounds`, чтобы не держать тысячи узлов в RAM).
+pub async fn measure_outbound(
+    leaf: Arc<dyn crate::outbound::Outbound>,
+    url: &str,
+    timeout_ms: u32,
+    warm: bool,
+) -> io::Result<u32> {
+    let url = parse_url(url).ok_or_else(|| other("замер: неверный адрес"))?;
     let target = Target::new(&url.host, url.port);
     let work = async {
         let (stream, fallback) = match leaf.dial(&target).await {

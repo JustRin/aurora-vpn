@@ -6,7 +6,7 @@
 //! события правят его, а перерисовывается только то, что от них зависит.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -14,7 +14,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::app::Event;
 use crate::core::log::LogLine;
-use crate::core::geoip::Country;
+use crate::core::geoip::{Country, CountryMap};
 use crate::model::{Network, Protocol, Security, ServerNode};
 use crate::settings::Subscription;
 use crate::state::{ConnState, Link, Status, Traffic};
@@ -32,7 +32,7 @@ pub struct View {
     pub measuring: std::collections::HashSet<String>,
     /// Адрес узла → страна. Ключ по адресу, а не по узлу: у нескольких узлов
     /// одной панели адрес обычно общий, и страна у них одна.
-    pub countries: Arc<HashMap<String, Country>>,
+    pub countries: Arc<CountryMap>,
     pub subs: Vec<Subscription>,
     pub status: Status,
     pub traffic: Traffic,
@@ -75,7 +75,7 @@ impl Model for NodeRows {
             Some(node_row(
                 node,
                 view.latency.get(&node.id).copied().flatten(),
-                view.countries.get(&node.address),
+                view.countries.get(&node.address).map(Arc::as_ref),
                 view.measuring.contains(&node.id),
             ))
         })
@@ -116,7 +116,17 @@ pub fn apply(ui: &AppWindow, event: Event) {
         }
         Event::Log(line) => push_log(ui, line),
         Event::Nodes(nodes) => {
-            with(|view| view.nodes = nodes);
+            with(|view| {
+                let valid: HashSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
+                if view.latency.len() > valid.len() {
+                    view.latency.retain(|id, _| valid.contains(id.as_str()));
+                    view.latency.shrink_to_fit();
+                } else {
+                    view.latency.retain(|id, _| valid.contains(id.as_str()));
+                }
+                view.measuring.retain(|id| valid.contains(id.as_str()));
+                view.nodes = nodes;
+            });
             render_nodes(ui);
         }
         Event::Subscriptions(subs) => {
@@ -527,7 +537,7 @@ pub fn toggle_group(ui: &AppWindow, id: &str) {
             let mut open = std::collections::HashSet::new();
             // Отправная точка — то, что человек видит на экране прямо сейчас.
             if let Some(node) = view.nodes.iter().find(|node| node.id == view.active_id) {
-                let sub = node.subscription_id.clone().unwrap_or_default();
+                let sub = node.subscription_id.as_deref().unwrap_or_default().to_string();
                 open.insert(sub);
             }
             open
@@ -561,7 +571,7 @@ fn render_active(ui: &AppWindow) {
         match active {
             Some(node) => {
                 let ms = view.latency.get(&node.id).copied().flatten();
-                let country = view.countries.get(&node.address);
+                let country = view.countries.get(&node.address).map(Arc::as_ref);
                 data.set_active_name(node.name.as_str().into());
                 data.set_active_label(active_label(node, country).into());
                 data.set_active_latency(latency_text(ms).into());
@@ -595,7 +605,7 @@ fn legacy_method(node: &ServerNode) -> Option<&'static str> {
     if node.protocol != Protocol::Shadowsocks {
         return None;
     }
-    aura_engine::legacy_shadowsocks_method(&node.method)
+    aura_engine::legacy_shadowsocks_method(node.method())
 }
 
 /// Подпись выбранного сервера: «Нидерланды · VLESS · vless-Me». Здесь страна
@@ -697,7 +707,7 @@ fn transport_label(node: &ServerNode) -> String {
         // MASQUE всегда поверх TLS; различает серверы версия HTTP: HTTP/2
         // Xray берёт, только если в alpn есть h2 и нет h3.
         Protocol::Masque => {
-            let has = |name: &str| node.alpn.iter().any(|a| a.eq_ignore_ascii_case(name));
+            let has = |name: &str| node.alpn().iter().any(|a| a.eq_ignore_ascii_case(name));
             let http = if has("h2") && !has("h3") { "HTTP/2" } else { "HTTP/3" };
             return format!("TLS · {http}");
         }
@@ -867,7 +877,7 @@ pub fn push_log(ui: &AppWindow, line: LogLine) {
     };
     // Тот же потолок, что у кольцевого буфера ядра: дальше журнал листают,
     // а не читают, и держать больше нечего.
-    if rows.row_count() >= 2000 {
+    if rows.row_count() >= crate::core::log::LOG_CAPACITY {
         rows.remove(0);
     }
     rows.push(log_row(&line));
@@ -974,18 +984,18 @@ mod tests {
     fn only_legacy_shadowsocks_rows_are_marked() {
         let mut node = ServerNode {
             protocol: Protocol::Shadowsocks,
-            method: "AES-256-CFB".into(),
             ..Default::default()
         };
+        node.set_method("AES-256-CFB");
         for measuring in [false, true] {
             let row = node_row(&node, None, None, measuring);
             assert!(row.legacy);
             assert_eq!(row.transport, "aes-256-cfb");
         }
-        node.method = "chacha20-ietf-poly1305".into();
+        node.set_method("chacha20-ietf-poly1305");
         assert_eq!(legacy_method(&node), None);
         node.protocol = Protocol::Vless;
-        node.method = "rc4-md5".into();
+        node.set_method("rc4-md5");
         assert_eq!(legacy_method(&node), None);
     }
 
@@ -1012,7 +1022,7 @@ mod tests {
             v.latency.insert("b".into(), Some(42));
             v.countries = Arc::new(HashMap::from([(
                 "b.example".into(),
-                Country { code: "NL".into(), ..Default::default() },
+                Arc::new(Country { code: "NL".into(), ..Default::default() }),
             )]));
         });
         let row = rows.row_data(0).unwrap();

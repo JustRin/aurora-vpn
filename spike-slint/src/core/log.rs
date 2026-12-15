@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use serde::{Deserialize, Serialize};
 
 /// Enough history to diagnose a failed handshake without growing unbounded.
-pub const LOG_CAPACITY: usize = 3000;
+pub const LOG_CAPACITY: usize = 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

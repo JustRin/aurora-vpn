@@ -698,7 +698,7 @@ fn wire(ui: &AppWindow, handle: &AppHandle, local: &Rc<Local>) {
                 v.nodes
                     .iter()
                     .find(|n| n.id == id.as_str())
-                    .map(|n| n.raw_link.clone())
+                    .map(|n| n.share_link())
                     .unwrap_or_default()
             });
             match clipboard::set_text(&link) {
@@ -1203,6 +1203,14 @@ fn wire(ui: &AppWindow, handle: &AppHandle, local: &Rc<Local>) {
             let ui_global = ui.global::<Ui>();
             ui_global.set_modal(0);
             ui_global.set_proc_selected(0);
+            PROCS.with(|procs| {
+                let mut list = procs.borrow_mut();
+                list.clear();
+                list.shrink_to_fit();
+            });
+            ui.global::<Data>()
+                .set_procs(ModelRc::new(VecModel::<crate::RunningApp>::default()));
+            crate::icons::clear_ephemeral();
             if picked.is_empty() {
                 return;
             }
@@ -1583,7 +1591,7 @@ fn write_draft(ui: &AppWindow, node: &ServerNode, is_new: bool) {
     draft.set_port(node.port.to_string().into());
     draft.set_uuid(node.uuid.as_str().into());
     draft.set_password(node.password.as_str().into());
-    draft.set_method(node.method.as_str().into());
+    draft.set_method(node.method().into());
     draft.set_network(NETWORKS.iter().position(|n| *n == node.network).unwrap_or(0) as i32);
     draft.set_security(match node.security {
         Security::None => 0,
@@ -1592,17 +1600,17 @@ fn write_draft(ui: &AppWindow, node: &ServerNode, is_new: bool) {
     });
     draft.set_path(node.path.as_str().into());
     draft.set_host(node.host.as_str().into());
-    draft.set_service_name(node.service_name.as_str().into());
+    draft.set_service_name(node.service_name().into());
     draft.set_sni(node.sni.as_str().into());
-    draft.set_fingerprint(node.fingerprint.as_str().into());
+    draft.set_fingerprint(node.fingerprint.as_ref().into());
     draft.set_public_key(node.public_key.as_str().into());
     draft.set_short_id(node.short_id.as_str().into());
-    draft.set_flow(node.flow.as_str().into());
+    draft.set_flow(node.flow.as_ref().into());
     draft.set_allow_insecure(node.allow_insecure);
     draft.set_mux(node.mux);
-    draft.set_username(node.username.as_str().into());
+    draft.set_username(node.username().into());
     // HTTP/2 Xray берёт, только если в alpn есть h2 и нет h3.
-    let has = |name: &str| node.alpn.iter().any(|a| a.eq_ignore_ascii_case(name));
+    let has = |name: &str| node.alpn().iter().any(|a| a.eq_ignore_ascii_case(name));
     draft.set_masque_http(i32::from(has("h2") && !has("h3")));
 }
 
@@ -1626,7 +1634,7 @@ fn read_draft(ui: &AppWindow, base: Option<ServerNode>) -> ServerNode {
     node.port = draft.get_port().parse().unwrap_or(node.port);
     node.uuid = draft.get_uuid().to_string();
     node.password = draft.get_password().to_string();
-    node.method = draft.get_method().to_string();
+    node.set_method(draft.get_method().to_string());
     // Транспорт, которого нет в списке формы (xhttp), сохраняется как был:
     // индекс её списка на него не указывает.
     if !matches!(node.network, Network::Xhttp) || draft.get_network() != 0 {
@@ -1642,19 +1650,19 @@ fn read_draft(ui: &AppWindow, base: Option<ServerNode>) -> ServerNode {
     };
     node.path = draft.get_path().to_string();
     node.host = draft.get_host().to_string();
-    node.service_name = draft.get_service_name().to_string();
+    node.set_service_name(draft.get_service_name().to_string());
     node.sni = draft.get_sni().to_string();
-    node.fingerprint = draft.get_fingerprint().to_string();
+    node.fingerprint = crate::model::intern_fingerprint(draft.get_fingerprint().as_str());
     node.public_key = draft.get_public_key().to_string();
     node.short_id = draft.get_short_id().to_string();
-    node.flow = draft.get_flow().to_string();
+    node.flow = crate::model::intern_flow(draft.get_flow().as_str());
     node.allow_insecure = draft.get_allow_insecure();
     node.mux = draft.get_mux();
     if node.protocol == Protocol::Masque {
-        node.username = draft.get_username().to_string();
+        node.set_username(draft.get_username().to_string());
         // MASQUE всегда поверх TLS, а версию HTTP задаёт alpn.
         node.security = Security::Tls;
-        node.alpn = vec![if draft.get_masque_http() == 1 { "h2" } else { "h3" }.to_string()];
+        node.set_alpn(vec![if draft.get_masque_http() == 1 { "h2" } else { "h3" }.to_string()]);
     }
     node
 }

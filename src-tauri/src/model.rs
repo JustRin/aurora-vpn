@@ -337,7 +337,7 @@ impl ServerNode {
     pub fn aura_supports(&self) -> bool {
         if matches!(
             self.protocol,
-            Protocol::Wireguard | Protocol::Amneziawg | Protocol::Tuic
+            Protocol::Wireguard | Protocol::Amneziawg
         ) {
             return false;
         }

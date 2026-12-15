@@ -39,6 +39,25 @@ pub fn memory(child: Option<&std::process::Child>) -> Option<Memory> {
     }
 }
 
+/// Return freed heap and clean working-set pages to Windows after large drops
+/// (deleting FREE pool, stopping Aura, hiding the window to tray).
+#[cfg(windows)]
+pub fn trim_memory() {
+    use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
+    use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    unsafe {
+        if let Ok(heap) = GetProcessHeap() {
+            let _ = HeapCompact(heap, HEAP_FLAGS(0));
+        }
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+#[cfg(not(windows))]
+pub fn trim_memory() {}
+
 #[cfg(not(windows))]
 pub fn memory(child: Option<&std::process::Child>) -> Option<Memory> {
     let pid = sysinfo::Pid::from_u32(child.map_or_else(std::process::id, std::process::Child::id));

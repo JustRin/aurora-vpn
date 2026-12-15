@@ -29,7 +29,7 @@ pub enum CoreEngine {
     SingBox,
     /// Свой движок на Rust (`engine/`): меньше памяти, нативные Veil, XHTTP,
     /// MASQUE и VLESS Encryption. Узел, который он пока не везёт (WireGuard/WARP,
-    /// TUIC, multiplex), на это подключение уходит на sing-box.
+    /// multiplex), на это подключение уходит на sing-box.
     #[default]
     Aura,
 }

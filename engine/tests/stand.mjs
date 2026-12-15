@@ -36,13 +36,31 @@ const children = [];
 const UUID = "b831381d-6324-4d53-ad4f-8cda48b30811";
 const PASSWORD = "stand-password";
 const SECRET = "stand-secret";
-const legacySS = ["aes-256-cfb", "rc4-md5", "chacha20-ietf"].map((method, i) => ({
-  port: 39025 + i, tag: `legacy-${method}`, method, password: PASSWORD,
+const SALAMANDER = "stand-salamander-secret";
+const legacySS = [
+  "aes-128-cfb", "aes-192-cfb", "aes-256-cfb",
+  "aes-128-ctr", "aes-192-ctr", "aes-256-ctr",
+  "rc4-md5", "chacha20-ietf",
+].map((method, i) => ({
+  port: 39033 + i, tag: `legacy-${method}`, method, password: PASSWORD,
 }));
-const ss2022 = [128, 256].map((bits, i) => ({
-  port: 39022 + i, tag: `ss2022-aes${bits}`, method: `2022-blake3-aes-${bits}-gcm`,
-  password: randomBytes(bits / 8).toString("base64"),
-}));
+const ss2022 = [
+  { port: 39022, tag: "ss2022-aes128", method: "2022-blake3-aes-128-gcm", password: randomBytes(16).toString("base64") },
+  { port: 39023, tag: "ss2022-aes256", method: "2022-blake3-aes-256-gcm", password: randomBytes(32).toString("base64") },
+  { port: 39028, tag: "ss2022-chacha20", method: "2022-blake3-chacha20-poly1305", password: randomBytes(32).toString("base64") },
+];
+const ss2022Eih = [128, 256].map((bits, i) => {
+  const server = randomBytes(bits / 8).toString("base64");
+  const user = randomBytes(bits / 8).toString("base64");
+  return {
+    port: 39029 + i,
+    tag: `ss2022-aes${bits}-eih`,
+    method: `2022-blake3-aes-${bits}-gcm`,
+    serverPassword: server,
+    userPassword: user,
+    password: `${server}:${user}`,
+  };
+});
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -157,6 +175,8 @@ const P = {
   http_tls: 39020,
   vmess_none: 39021,
   grpc_empty: 39024,
+  hy2_salamander: 39031,
+  tuic: 39032,
 };
 
 function xrayConfig(keys) {
@@ -252,6 +272,15 @@ function singboxServerConfig() {
     log: { level: "warn" },
     inbounds: [
       ...ss2022.map(({port, ...opts}) => ({ type: "shadowsocks", listen: "127.0.0.1", listen_port: port, ...opts })),
+      ...ss2022Eih.map(({port, tag, method, serverPassword, userPassword}) => ({
+        type: "shadowsocks",
+        tag,
+        listen: "127.0.0.1",
+        listen_port: port,
+        method,
+        password: serverPassword,
+        users: [{ name: "u1", password: userPassword }],
+      })),
       vless("grpc-tls", P.grpc_tls, { type: "grpc", service_name: "test" }, true),
       vless("http", P.http, { type: "http", path: "/test", host: ["localhost"] }, false),
       vless("http-tls", P.http_tls, { type: "http", path: "/test", host: ["localhost"] }, true),
@@ -262,6 +291,24 @@ function singboxServerConfig() {
         listen: "127.0.0.1",
         listen_port: P.hy2,
         users: [{ password: PASSWORD }],
+        tls: { enabled: true, alpn: ["h3"], certificate_path: path.join(dir, "cert.pem"), key_path: path.join(dir, "key.pem") },
+      },
+      {
+        type: "hysteria2",
+        tag: "hy2-salamander-in",
+        listen: "127.0.0.1",
+        listen_port: P.hy2_salamander,
+        users: [{ password: PASSWORD }],
+        obfs: { type: "salamander", password: SALAMANDER },
+        tls: { enabled: true, alpn: ["h3"], certificate_path: path.join(dir, "cert.pem"), key_path: path.join(dir, "key.pem") },
+      },
+      {
+        type: "tuic",
+        tag: "tuic-in",
+        listen: "127.0.0.1",
+        listen_port: P.tuic,
+        users: [{ uuid: UUID, password: PASSWORD }],
+        congestion_control: "bbr",
         tls: { enabled: true, alpn: ["h3"], certificate_path: path.join(dir, "cert.pem"), key_path: path.join(dir, "key.pem") },
       },
     ],
@@ -302,10 +349,30 @@ function outbounds(keys) {
     base("vmess-plain", "vmess", P.vmess_plain, { uuid: UUID, security: "auto", alter_id: 0 }),
     base("vmess-ws", "vmess", P.vmess_ws, { uuid: UUID, security: "auto", alter_id: 0, transport: { type: "ws", path: "/vm" } }),
     ...[...ss2022, ...legacySS].map(({tag, port, ...opts}) => base(tag, "shadowsocks", port, opts)),
+    ...ss2022Eih.map(({tag, port, method, password}) => base(tag, "shadowsocks", port, { method, password })),
     base("ss-chacha", "shadowsocks", P.ss_chacha, { method: "chacha20-ietf-poly1305", password: PASSWORD }),
     base("ss-aes256", "shadowsocks", P.ss_aes256, { method: "aes-256-gcm", password: PASSWORD }),
     base("ss-aes128", "shadowsocks", P.ss_aes128, { method: "aes-128-gcm", password: PASSWORD }),
     base("hysteria2", "hysteria2", P.hy2, { password: PASSWORD, tls: { enabled: true, server_name: "localhost", insecure: true, alpn: ["h3"] } }),
+    base("hysteria2-salamander", "hysteria2", P.hy2_salamander, {
+      password: PASSWORD,
+      obfs: { type: "salamander", password: SALAMANDER },
+      tls: { enabled: true, server_name: "localhost", insecure: true, alpn: ["h3"] },
+    }),
+    base("tuic-native", "tuic", P.tuic, {
+      uuid: UUID,
+      password: PASSWORD,
+      congestion_control: "bbr",
+      udp_relay_mode: "native",
+      tls: { enabled: true, server_name: "localhost", insecure: true, alpn: ["h3"] },
+    }),
+    base("tuic-quic", "tuic", P.tuic, {
+      uuid: UUID,
+      password: PASSWORD,
+      congestion_control: "cubic",
+      udp_relay_mode: "quic",
+      tls: { enabled: true, server_name: "localhost", insecure: true },
+    }),
   ];
 }
 
@@ -365,7 +432,7 @@ async function udpEcho(mixed) {
     await new Promise((resolve) => echo.bind(0, "127.0.0.1", resolve));
     const port = echo.address().port;
     const head = Buffer.from([0, 0, 0, 1, 127, 0, 0, 1, port >> 8, port & 255]);
-    for (const size of [32, 1200, 512]) {
+    for (const size of [32, 1200, 2400, 512]) {
       const packet = Buffer.concat([head, randomBytes(size)]);
       await new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error("таймаут UDP")), 3000);
@@ -526,7 +593,14 @@ for (const node of nodes) {
     const echo = await fetchThrough(MIXED, "/echo", "POST", up);
     if (!echo.body.equals(up)) throw new Error(`эхо разошлось: ${echo.body.length} Б из ${up.length}`);
 
-    if (tag.startsWith("legacy-") || tag.startsWith("ss2022-") || tag.startsWith("vless-grpc") || ["vless-http", "vless-http-tls", "vmess-none"].includes(tag)) {
+    if (
+      tag.startsWith("legacy-") ||
+      tag.startsWith("ss2022-") ||
+      tag.startsWith("hysteria2") ||
+      tag.startsWith("tuic-") ||
+      tag.startsWith("vless-grpc") ||
+      ["vless-http", "vless-http-tls", "vmess-none"].includes(tag)
+    ) {
       line.step = "udp";
       await udpEcho(MIXED);
     }

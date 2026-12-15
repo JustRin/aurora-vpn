@@ -130,6 +130,11 @@ pub struct OutboundOpts {
     pub obfs: Option<ObfsOpts>,
     #[serde(deserialize_with = "listable")]
     pub server_ports: Vec<String>,
+    // TUIC
+    pub congestion_control: String,
+    pub udp_relay_mode: String,
+    pub zero_rtt_handshake: bool,
+    pub heartbeat: String,
     // Группы
     pub outbounds: Vec<String>,
     pub default: String,
@@ -301,8 +306,9 @@ impl RuleOpts {
 }
 
 pub fn load(path: &std::path::Path) -> Result<Config, String> {
-    let raw = std::fs::read(path).map_err(|e| format!("чтение {}: {e}", path.display()))?;
-    serde_json::from_slice(&raw).map_err(|e| format!("разбор {}: {e}", path.display()))
+    let file = std::fs::File::open(path).map_err(|e| format!("чтение {}: {e}", path.display()))?;
+    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    serde_json::from_reader(reader).map_err(|e| format!("разбор {}: {e}", path.display()))
 }
 
 /// `"3m"`, `"30s"`, `"1h"` → секунды; пустое и непонятное — `fallback`.

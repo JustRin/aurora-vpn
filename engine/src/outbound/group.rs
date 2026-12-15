@@ -19,7 +19,7 @@ use crate::config::{seconds, OutboundOpts};
 
 pub struct Selector {
     tag: String,
-    members: Vec<String>,
+    members: RwLock<Vec<String>>,
     current: RwLock<String>,
 }
 
@@ -30,7 +30,11 @@ impl Selector {
         } else {
             o.default.clone()
         };
-        Self { tag: o.tag.clone(), members: o.outbounds.clone(), current: RwLock::new(current) }
+        Self {
+            tag: o.tag.clone(),
+            members: RwLock::new(o.outbounds.clone()),
+            current: RwLock::new(current),
+        }
     }
 }
 
@@ -49,10 +53,16 @@ impl Outbound for Selector {
         Some(self.current.read().clone())
     }
     fn members(&self) -> Vec<String> {
-        self.members.clone()
+        self.members.read().clone()
+    }
+    fn add_member(&self, member: &str) {
+        let mut list = self.members.write();
+        if !list.iter().any(|m| m == member) {
+            list.push(member.to_string());
+        }
     }
     fn select(&self, member: &str) -> Result<(), String> {
-        if !self.members.iter().any(|m| m == member) {
+        if !self.members.read().iter().any(|m| m == member) {
             return Err(format!("в группе {} нет {member}", self.tag));
         }
         *self.current.write() = member.to_string();

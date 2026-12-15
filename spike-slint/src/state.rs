@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::android::AndroidEngine;
 use crate::core::balancer::Brain;
 use crate::core::clash::ClashApi;
-use crate::core::geoip::Country;
+use crate::core::geoip::{self, Country, CountryMap};
 #[cfg(not(target_os = "android"))]
 use crate::core::process::{CoreSupervisor, Engine};
 use crate::error::Result;
@@ -156,7 +156,7 @@ pub struct AppState {
     /// node id → last measured latency; `None` means "probed and unreachable".
     pub latency: RwLock<HashMap<String, Option<u32>>>,
     /// Адрес узла → страна (из офлайн-базы DB-IP, кэшируется на диске).
-    pub countries: RwLock<Arc<HashMap<String, Country>>>,
+    pub countries: RwLock<Arc<CountryMap>>,
     /// node id → outbound tag of the currently running core.
     pub tags: RwLock<HashMap<String, String>>,
     /// Теги узлов, которые балансировщик вправе мерить и выбирать — состав
@@ -234,19 +234,21 @@ impl AppState {
         // (у панелей это десяток строк на одном адресе), а по id адресуются и
         // выбор сервера, и задержка, и удаление.
         {
-            let mut seen = std::collections::HashSet::new();
-            let mut repaired = false;
-            for node in &mut nodes {
-                if !seen.insert(node.id.clone()) {
-                    node.id = uuid::Uuid::new_v4().to_string();
-                    seen.insert(node.id.clone());
-                    repaired = true;
+            let has_dups = {
+                let mut seen = std::collections::HashSet::with_capacity(nodes.len());
+                nodes.iter().any(|n| !seen.insert(n.id.as_str()))
+            };
+            if has_dups {
+                let mut seen = std::collections::HashSet::with_capacity(nodes.len());
+                for node in &mut nodes {
+                    if !seen.insert(node.id.clone()) {
+                        node.id = uuid::Uuid::new_v4().to_string();
+                        seen.insert(node.id.clone());
+                    }
                 }
-            }
-            // Сразу на диск: иначе каждый запуск раздавал бы дубликатам новые
-            // случайные id, и выбранный сервер переезжал бы вместе с ними.
-            if repaired {
-                let _ = store.save("servers", &nodes);
+                // Сразу на диск: иначе каждый запуск раздавал бы дубликатам новые
+                // случайные id, и выбранный сервер переезжал бы вместе с ними.
+                let _ = store.save_compact("servers", &nodes);
             }
         }
         let subs: Vec<Subscription> = store.load("subscriptions");
@@ -259,7 +261,18 @@ impl AppState {
         let ui: UiState = store.load("ui");
         let warp: WarpAccount = store.load("warp");
         let engine_overrides: HashMap<String, String> = store.load("engines");
-        let countries: HashMap<String, Country> = store.load("countries");
+        let raw_countries: HashMap<String, Country> = store.load("countries");
+        let valid_addrs: HashSet<&str> = nodes.iter().map(|n| n.address.as_str()).collect();
+        let raw_len = raw_countries.len();
+        let mut countries: CountryMap = raw_countries
+            .into_iter()
+            .filter(|(addr, _)| valid_addrs.contains(addr.as_str()))
+            .map(|(addr, country)| (addr, geoip::intern_country(country)))
+            .collect();
+        countries.shrink_to_fit();
+        if countries.len() < raw_len {
+            let _ = store.save_compact("countries", &countries);
+        }
 
         // Ядро, пережившее прошлый сеанс, здесь больше не снимается молча:
         // оно держит и файл кэша, и виртуальный адаптер, и через него всё ещё
@@ -366,7 +379,7 @@ impl AppState {
     }
 
     pub fn save_nodes(&self) -> Result<()> {
-        self.store.save("servers", &*self.nodes.read())
+        self.store.save_compact("servers", &*self.nodes.read())
     }
 
     pub fn save_subs(&self) -> Result<()> {

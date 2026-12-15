@@ -10,13 +10,19 @@
 //! уносит свои серверы с собой.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Local, TimeZone, Timelike};
+use tokio::sync::Semaphore;
 
 use crate::error::{AppError, Result};
 use crate::link::{self, ParseReport};
 use crate::model::ServerNode;
+
+/// Сколько списков скачивать одновременно: ограничиваем пик памяти и
+/// фрагментацию кучи вместо 34 одновременных HTTP-ответов и разборов.
+const FETCH_CONCURRENCY: usize = 6;
 
 /// Имя пула в списке — одинаковое на всех языках, как и у WARP.
 pub const NAME: &str = "FREE";
@@ -102,38 +108,71 @@ pub struct Pool {
 /// Списки независимы: недоступный пропускается, лишь бы хоть один пришёл.
 /// Ошибка — только когда не пришло ничего.
 pub async fn fetch() -> Result<Pool> {
-    let client = crate::net::http_builder()
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(20))
-        // Как и у обычных подписок: списки доступны и без туннеля, а
-        // полунастроенный системный прокси подвесил бы обновление.
-        .no_proxy()
-        .user_agent("Aurora-VPN/0.1 (sing-box)")
-        .build()?;
+    let client = crate::net::direct_client();
+    let sem = Arc::new(Semaphore::new(FETCH_CONCURRENCY));
 
-    // Порядок задач — порядок списков: при повторе остаётся экземпляр из того
-    // списка, что стоит выше, и так от обновления к обновлению.
-    let tasks: Vec<_> = SOURCES
+    let items: Vec<(&'static Source, &'static str, String)> = SOURCES
         .iter()
         .flat_map(|source| source.lists.iter().map(move |&name| (source, name)))
         .map(|(source, name)| {
             let label = format!("{}/{}", source.label, name.replace("%2B", "+"));
-            (
-                label,
-                tokio::spawn(fetch_list(client.clone(), source.mirrors, name)),
-            )
+            (source, name, label)
         })
         .collect();
+    let total = items.len();
 
-    let mut nodes = Vec::new();
-    let mut errors = Vec::new();
-    for (label, task) in tasks {
-        match task.await {
-            Ok(Ok(report)) => nodes.extend(report.nodes),
-            Ok(Err(e)) => errors.push((label, e.to_string())),
-            Err(e) => errors.push((label, e.to_string())),
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, (source, name, label)) in items.into_iter().enumerate() {
+        let client = client.clone();
+        let sem = sem.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let res = fetch_list(client, source.mirrors, name).await;
+            (idx, label, res)
+        });
+    }
+
+    // Принимаем готовые списки и сразу сливаем непрерывный префикс 0, 1, 2…
+    // в общий дедуплицированный вектор: порядок и приоритет источников 100%
+    // детерминированы, но все 34 не-дедуплицированных списка не лежат в RAM разом.
+    let mut ready: Vec<Option<Vec<ServerNode>>> = (0..total).map(|_| None).collect();
+    let mut next_idx = 0usize;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut nodes: Vec<ServerNode> = Vec::new();
+    let mut fetched = 0usize;
+    let mut errors: Vec<(usize, String, String)> = Vec::new();
+
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((idx, _label, Ok(report))) => {
+                ready[idx] = Some(report.nodes);
+            }
+            Ok((idx, label, Err(e))) => {
+                ready[idx] = Some(Vec::new());
+                errors.push((idx, label, e.to_string()));
+            }
+            Err(e) => {
+                errors.push((usize::MAX, "task".into(), e.to_string()));
+            }
+        }
+        while next_idx < total {
+            let Some(batch) = ready[next_idx].take() else {
+                break;
+            };
+            next_idx += 1;
+            fetched += batch.len();
+            for mut node in batch {
+                node.address.make_ascii_lowercase();
+                if seen.insert(node.fingerprint_key()) {
+                    nodes.push(node);
+                }
+            }
         }
     }
+    drop(seen);
+    drop(ready);
+    errors.sort_by_key(|(idx, _, _)| *idx);
+    let errors: Vec<(String, String)> = errors.into_iter().map(|(_, l, e)| (l, e)).collect();
 
     if nodes.is_empty() {
         let why = errors
@@ -145,10 +184,9 @@ pub async fn fetch() -> Result<Pool> {
         )));
     }
 
-    let fetched = nodes.len();
-    let nodes = dedup(nodes);
+    nodes.shrink_to_fit();
     Ok(Pool {
-        duplicates: fetched - nodes.len(),
+        duplicates: fetched.saturating_sub(nodes.len()),
         nodes,
         errors,
     })
@@ -170,6 +208,8 @@ async fn fetch_list(
         let attempt = async {
             let body = client
                 .get(format!("{base}/{name}"))
+                .header(reqwest::header::USER_AGENT, "Aurora-VPN/0.1 (sing-box)")
+                .timeout(Duration::from_secs(20))
                 .send()
                 .await?
                 .error_for_status()?
@@ -203,8 +243,9 @@ pub fn dedup(mut nodes: Vec<ServerNode>) -> Vec<ServerNode> {
     for node in &mut nodes {
         node.address.make_ascii_lowercase();
     }
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(nodes.len());
     nodes.retain(|node| seen.insert(node.fingerprint_key()));
+    nodes.shrink_to_fit();
     nodes
 }
 
@@ -245,7 +286,7 @@ mod tests {
             address: address.into(),
             port: 443,
             uuid: uuid.into(),
-            fingerprint: fingerprint.into(),
+            fingerprint: crate::model::intern_fingerprint(fingerprint),
             ..Default::default()
         }
     }

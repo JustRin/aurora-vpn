@@ -124,7 +124,21 @@ export function latencyTier(ms: number | null | undefined): "good" | "ok" | "bad
 export function legacyCipher(node?: ServerNode): string | undefined {
   if (node?.protocol !== "shadowsocks") return;
   const method = node.method.trim().toLowerCase();
-  if (["aes-256-cfb", "rc4-md5", "chacha20-ietf"].includes(method)) return method;
+  if (
+    [
+      "aes-128-cfb",
+      "aes-192-cfb",
+      "aes-256-cfb",
+      "aes-128-ctr",
+      "aes-192-ctr",
+      "aes-256-ctr",
+      "rc4-md5",
+      "chacha20-ietf",
+      "xchacha20",
+    ].includes(method)
+  ) {
+    return method;
+  }
 }
 
 export function protocolLabel(protocol: string): string {

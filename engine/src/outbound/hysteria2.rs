@@ -28,6 +28,174 @@ const FRAME_TCP_REQUEST: u64 = 0x401;
 const AUTH_OK: u16 = 233;
 const IDLE_CLOSE: Duration = Duration::from_secs(60);
 const UDP_BUFFER: usize = 16 * 1024 * 1024;
+const SALAMANDER_SALT_LEN: usize = 8;
+
+fn salamander_key(psk: &[u8], salt: &[u8; SALAMANDER_SALT_LEN]) -> [u8; 32] {
+    use blake2::{Blake2b, Digest};
+    type Blake2b256 = Blake2b<blake2::digest::consts::U32>;
+    let mut h = Blake2b256::new();
+    h.update(psk);
+    h.update(salt);
+    let digest = h.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest);
+    key
+}
+
+fn salamander_obfuscate_with_salt(
+    psk: &[u8],
+    salt: &[u8; SALAMANDER_SALT_LEN],
+    plain: &[u8],
+    out: &mut Vec<u8>,
+) {
+    let key = salamander_key(psk, salt);
+    out.clear();
+    out.reserve(SALAMANDER_SALT_LEN + plain.len());
+    out.extend_from_slice(salt);
+    for (i, &b) in plain.iter().enumerate() {
+        out.push(b ^ key[i % 32]);
+    }
+}
+
+fn salamander_obfuscate(psk: &[u8], plain: &[u8], out: &mut Vec<u8>) {
+    let mut salt = [0u8; SALAMANDER_SALT_LEN];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut salt);
+    salamander_obfuscate_with_salt(psk, &salt, plain, out);
+}
+
+fn salamander_deobfuscate(psk: &[u8], wire: &[u8], dst: &mut [u8]) -> Option<usize> {
+    if wire.len() <= SALAMANDER_SALT_LEN {
+        return None;
+    }
+    let salt: &[u8; SALAMANDER_SALT_LEN] = wire[..SALAMANDER_SALT_LEN].try_into().ok()?;
+    let payload = &wire[SALAMANDER_SALT_LEN..];
+    if payload.len() > dst.len() {
+        return None;
+    }
+    let key = salamander_key(psk, salt);
+    for (i, (&b, slot)) in payload.iter().zip(&mut dst[..payload.len()]).enumerate() {
+        *slot = b ^ key[i % 32];
+    }
+    Some(payload.len())
+}
+
+/// Обёртка над UDP-сокетом Quinn для обфускации Salamander.
+/// Отключает GSO на передаче и держит собственный приёмный буфер с запасом
+/// на 8-байтную соль на каждый GRO-сегмент (иначе Windows отвечает WSAEMSGSIZE).
+#[derive(Debug)]
+struct SalamanderSocket {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    psk: Arc<[u8]>,
+    tx_buf: Mutex<Vec<u8>>,
+    rx_buf: Mutex<Vec<u8>>,
+}
+
+impl SalamanderSocket {
+    fn new(inner: Arc<dyn quinn::AsyncUdpSocket>, psk: Arc<[u8]>) -> Self {
+        Self { inner, psk, tx_buf: Mutex::new(Vec::new()), rx_buf: Mutex::new(Vec::new()) }
+    }
+}
+
+impl quinn::AsyncUdpSocket for SalamanderSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
+        let mut buf = self.tx_buf.lock();
+        let step = transmit.segment_size.unwrap_or(transmit.contents.len()).max(1);
+        for chunk in transmit.contents.chunks(step) {
+            salamander_obfuscate(&self.psk, chunk, &mut buf);
+            let wrapped = quinn::udp::Transmit {
+                destination: transmit.destination,
+                ecn: transmit.ecn,
+                contents: &buf,
+                segment_size: None,
+                src_ip: transmit.src_ip,
+            };
+            self.inner.try_send(&wrapped)?;
+        }
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        if bufs.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let gro = self.inner.max_receive_segments().max(1);
+        let max_out = bufs.iter().map(|b| b.len()).max().unwrap_or(0);
+        let slot_in = max_out + SALAMANDER_SALT_LEN * gro;
+        let mut rx = self.rx_buf.lock();
+        let needed = bufs.len() * slot_in;
+        if rx.len() < needed {
+            rx.resize(needed, 0);
+        }
+        loop {
+            let n = if bufs.len() == 1 {
+                let mut one = [io::IoSliceMut::new(&mut rx[..slot_in])];
+                ready!(self.inner.poll_recv(cx, &mut one, meta))?
+            } else {
+                let mut scratch: Vec<io::IoSliceMut<'_>> =
+                    rx[..needed].chunks_mut(slot_in).map(io::IoSliceMut::new).collect();
+                ready!(self.inner.poll_recv(cx, &mut scratch, meta))?
+            };
+            if n == 0 {
+                return Poll::Ready(Ok(0));
+            }
+            let mut kept = 0usize;
+            for i in 0..n {
+                let m = meta[i];
+                if m.len == 0 {
+                    continue;
+                }
+                let stride = if m.stride == 0 || m.stride > m.len { m.len } else { m.stride };
+                let src = &rx[i * slot_in..i * slot_in + m.len];
+                let dst = &mut *bufs[kept];
+                let mut out_pos = 0usize;
+                let mut out_stride = 0usize;
+                let mut valid = true;
+                for seg in src.chunks(stride) {
+                    let Some(plain_len) = salamander_deobfuscate(&self.psk, seg, &mut dst[out_pos..]) else {
+                        valid = false;
+                        break;
+                    };
+                    if out_stride == 0 {
+                        out_stride = plain_len;
+                    }
+                    out_pos += plain_len;
+                }
+                if valid && out_pos > 0 {
+                    meta[kept] = quinn::udp::RecvMeta { len: out_pos, stride: out_stride, ..m };
+                    kept += 1;
+                }
+            }
+            if kept > 0 {
+                return Poll::Ready(Ok(kept));
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        1
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
 
 fn write_varint(out: &mut Vec<u8>, v: u64) {
     if v < 1 << 6 {
@@ -88,6 +256,7 @@ pub struct Hysteria2 {
     server: String,
     port: u16,
     password: String,
+    obfs: Option<Arc<[u8]>>,
     sni: String,
     insecure: bool,
     alpn: Vec<String>,
@@ -98,11 +267,18 @@ static NEXT_SESSION: AtomicU32 = AtomicU32::new(1);
 
 impl Hysteria2 {
     pub fn new(o: &OutboundOpts) -> Result<Self, String> {
-        if let Some(obfs) = &o.obfs {
-            if !obfs.kind.is_empty() {
-                return Err(format!("hysteria2: обфускация {} пока не поддержана", obfs.kind));
-            }
-        }
+        let obfs = match &o.obfs {
+            Some(obfs) if !obfs.kind.is_empty() => match obfs.kind.to_ascii_lowercase().as_str() {
+                "salamander" => {
+                    if obfs.password.is_empty() {
+                        return Err("hysteria2: для salamander нужен пароль".to_string());
+                    }
+                    Some(Arc::from(obfs.password.as_bytes()))
+                }
+                other => return Err(format!("hysteria2: обфускация {other} пока не поддержана")),
+            },
+            _ => None,
+        };
         let tls = o.tls.clone().unwrap_or_default();
         let sni = if tls.server_name.is_empty() { o.server.clone() } else { tls.server_name.clone() };
         let alpn = if tls.alpn.is_empty() { vec!["h3".to_string()] } else { tls.alpn.clone() };
@@ -111,6 +287,7 @@ impl Hysteria2 {
             server: o.server.clone(),
             port: o.server_port,
             password: o.password.clone(),
+            obfs,
             sni,
             insecure: tls.insecure,
             alpn,
@@ -130,9 +307,11 @@ impl Hysteria2 {
         let crypto = Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(io::Error::other)?);
 
         let sni = self.sni.clone();
+        let obfs = self.obfs.clone();
         let (endpoint, conn) = crate::common::race(addrs, move |addr: SocketAddr| {
             let crypto = crypto.clone();
             let sni = sni.clone();
+            let obfs = obfs.clone();
             async move {
                 let socket = udp_std_socket(addr.is_ipv6())?;
                 // Системные 64 КБ переполняются уже на сотнях мегабит: потерянная датаграмма
@@ -160,9 +339,16 @@ impl Hysteria2 {
                 client.transport_config(Arc::new(transport));
 
                 let mut ep_cfg = quinn::EndpointConfig::default();
-                let _ = ep_cfg.max_udp_payload_size(1472);
+                let _ = ep_cfg.max_udp_payload_size(if obfs.is_some() { 1464 } else { 1472 });
                 let runtime = quinn::default_runtime().ok_or_else(|| other("hysteria2: нет рантайма"))?;
-                let endpoint = quinn::Endpoint::new(ep_cfg, None, socket, runtime)?;
+                let endpoint = match obfs {
+                    Some(psk) => {
+                        let inner = runtime.wrap_udp_socket(socket)?;
+                        let wrapped = Arc::new(SalamanderSocket::new(inner, psk));
+                        quinn::Endpoint::new_with_abstract_socket(ep_cfg, None, wrapped, runtime)?
+                    }
+                    None => quinn::Endpoint::new(ep_cfg, None, socket, runtime)?,
+                };
                 let conn = tokio::time::timeout(
                     crate::common::DIAL_TIMEOUT,
                     endpoint.connect_with(client, addr, &sni).map_err(io::Error::other)?,
@@ -548,5 +734,37 @@ mod tests {
         let (len, n) = read_varint_slice(&req[used..]).unwrap();
         let at = used + n;
         assert_eq!(&req[at..at + len as usize], b"example.com:443");
+    }
+
+    #[test]
+    fn salamander_roundtrip_and_bounds() {
+        let psk = b"rain-secret";
+        let salt = [1, 2, 3, 4, 5, 6, 7, 8];
+        let payload: Vec<u8> = (0..100u8).collect();
+        let mut wire = Vec::new();
+        salamander_obfuscate_with_salt(psk, &salt, &payload, &mut wire);
+        assert_eq!(wire.len(), payload.len() + SALAMANDER_SALT_LEN);
+        assert_eq!(&wire[..8], &salt);
+        assert_ne!(&wire[8..], payload.as_slice());
+
+        let mut plain = vec![0u8; payload.len()];
+        assert_eq!(salamander_deobfuscate(psk, &wire, &mut plain), Some(payload.len()));
+        assert_eq!(plain, payload);
+
+        // Короткие пакеты и нехватка места в буфере отбрасываются без паники.
+        assert_eq!(salamander_deobfuscate(psk, &[0u8; 8], &mut plain), None);
+        assert_eq!(salamander_deobfuscate(psk, &wire, &mut plain[..10]), None);
+
+        // Конструктор принимает salamander с паролем и отвергает пустой пароль / чужой тип.
+        let mut opts = OutboundOpts {
+            obfs: Some(crate::config::ObfsOpts { kind: "salamander".into(), password: "rain".into() }),
+            ..Default::default()
+        };
+        assert!(Hysteria2::new(&opts).is_ok());
+        opts.obfs.as_mut().unwrap().password.clear();
+        assert!(Hysteria2::new(&opts).is_err());
+        opts.obfs.as_mut().unwrap().kind = "unknown".into();
+        opts.obfs.as_mut().unwrap().password = "x".into();
+        assert!(Hysteria2::new(&opts).is_err());
     }
 }

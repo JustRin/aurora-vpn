@@ -64,6 +64,9 @@ struct Store {
     /// букву в строке поиска, и без этого одна иконка встала бы в очередь
     /// десяток раз.
     queued: HashSet<String>,
+    /// Ключи строк раздельного туннеля (`keep == true`), которые остаются в
+    /// памяти при очистке временного кэша пикера процессов.
+    kept: HashSet<String>,
 }
 
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::default()));
@@ -171,6 +174,17 @@ pub fn forget_missing() {
     store.queued.retain(|key| known.contains(key));
 }
 
+/// Освободить временные иконки пикера «Запущенные приложения», оставив только
+/// иконки активных правил раздельного туннеля.
+pub fn clear_ephemeral() {
+    let Ok(mut store) = STORE.lock() else { return };
+    let kept = store.kept.clone();
+    store.done.retain(|key, _| kept.contains(key));
+    store.done.shrink_to_fit();
+    store.queued.retain(|key| kept.contains(key));
+    store.queued.shrink_to_fit();
+}
+
 fn request(name: &str, path: &str, size: u32, keep: bool) -> Option<slint::Image> {
     if name.is_empty() && path.is_empty() {
         return None;
@@ -183,6 +197,9 @@ fn request(name: &str, path: &str, size: u32, keep: bool) -> Option<slint::Image
         if path.is_empty() { name } else { path }.to_lowercase()
     );
     let mut store = STORE.lock().ok()?;
+    if keep {
+        store.kept.insert(key.clone());
+    }
     if let Some(bits) = store.done.get(&key) {
         return bits
             .as_deref()

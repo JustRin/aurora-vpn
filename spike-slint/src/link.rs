@@ -1,7 +1,7 @@
 //! Parsing of share links produced by 3x-ui / Xray / v2rayN, plus subscription
 //! payloads (a base64 blob or a plain newline-separated list of those links).
 
-use std::collections::HashMap;
+use std::borrow::Cow;
 
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -9,11 +9,25 @@ use percent_encoding::percent_decode_str;
 use serde_json::Value;
 
 use crate::error::{AppError, Result};
-use crate::model::{Network, Protocol, Security, ServerNode};
+use crate::model::{
+    intern_fingerprint, intern_flow, Network, Protocol, Security, ServerNode,
+};
 
 /// Decode base64 that may be standard or URL-safe, padded or not.
 pub fn b64_decode(input: &str) -> Option<Vec<u8>> {
-    let cleaned: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    // Reject non-base64 inputs (like plain-text link lists containing `://`)
+    // before copying the whole payload into a temporary String.
+    if !input.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_' | b' ' | b'\t' | b'\r' | b'\n')
+    }) {
+        return None;
+    }
+    let cleaned: Cow<'_, str> = if input.bytes().any(|b| b.is_ascii_whitespace()) {
+        Cow::Owned(input.chars().filter(|c| !c.is_whitespace()).collect())
+    } else {
+        Cow::Borrowed(input)
+    };
     let trimmed = cleaned.trim_end_matches('=');
     URL_SAFE_NO_PAD
         .decode(trimmed)
@@ -25,16 +39,45 @@ fn pct(value: &str) -> String {
     percent_decode_str(value).decode_utf8_lossy().into_owned()
 }
 
-struct UriParts {
-    userinfo: String,
+fn pct_cow(value: &str) -> Cow<'_, str> {
+    if value.as_bytes().contains(&b'%') {
+        percent_decode_str(value).decode_utf8_lossy()
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
+struct UriParts<'a> {
+    userinfo: &'a str,
     host: String,
     port: u16,
-    query: HashMap<String, String>,
+    query: Cow<'a, str>,
     fragment: String,
 }
 
+impl<'a> UriParts<'a> {
+    fn for_each_query(&self, mut f: impl FnMut(&str, Cow<'_, str>)) {
+        for pair in self.query.split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = pct_cow(k);
+            let val = pct_cow(v);
+            f(key.as_ref(), val);
+        }
+    }
+
+    fn query_get(&self, name: &str) -> Option<Cow<'_, str>> {
+        let mut found = None;
+        self.for_each_query(|k, v| {
+            if k.eq_ignore_ascii_case(name) {
+                found = Some(v.into_owned());
+            }
+        });
+        found.map(Cow::Owned)
+    }
+}
+
 /// Split `user@host:port?query#fragment` — the shape every non-vmess share link uses.
-fn split_uri(rest: &str) -> Result<UriParts> {
+fn split_uri(rest: &str) -> Result<UriParts<'_>> {
     let (before_fragment, fragment) = match rest.split_once('#') {
         Some((a, b)) => (a, pct(b)),
         None => (rest, String::new()),
@@ -48,8 +91,8 @@ fn split_uri(rest: &str) -> Result<UriParts> {
     // Split on the LAST '@' so an un-encoded '@' inside a password cannot
     // swallow the host.
     let (userinfo, hostport) = match authority.rsplit_once('@') {
-        Some((u, h)) => (u.to_string(), h),
-        None => (String::new(), authority),
+        Some((u, h)) => (u, h),
+        None => ("", authority),
     };
     // `host:443/?…` — пустой путь перед запросом; так, со слэшем, пишет ссылки
     // сам Hysteria2. Слэш в адресе не встречается, а до `@` резать нельзя: в
@@ -62,12 +105,11 @@ fn split_uri(rest: &str) -> Result<UriParts> {
     // экранированным: `security=reality&amp;pbk=…`. Без раскодирования ключ
     // превращается в `amp;pbk`, и узел REALITY остаётся без ключа. Буквально
     // `&amp;` внутри значения не бывает: `&` там пишется как `%26`.
-    let query_str = query_str.replace("&amp;", "&");
-    let mut query = HashMap::new();
-    for pair in query_str.split('&').filter(|p| !p.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        query.insert(pct(k).to_lowercase(), pct(v));
-    }
+    let query = if query_str.contains("&amp;") {
+        Cow::Owned(query_str.replace("&amp;", "&"))
+    } else {
+        Cow::Borrowed(query_str)
+    };
 
     Ok(UriParts {
         userinfo,
@@ -147,42 +189,82 @@ fn fallback_name(node: &ServerNode) -> String {
 }
 
 /// Apply the query parameters that VLESS/trojan share links have in common.
-fn apply_common_query(node: &mut ServerNode, q: &HashMap<String, String>) -> Result<()> {
-    let get = |k: &str| q.get(k).map(String::as_str).unwrap_or("");
+fn apply_common_query(node: &mut ServerNode, parts: &UriParts<'_>) -> Result<()> {
+    let mut err: Option<AppError> = None;
+    let mut header_type_http = false;
+    let mut allow_insecure = false;
+    let mut explicit_host = false;
 
-    node.network = map_network(get("type"))?;
-    node.security = map_security(get("security"))?;
+    parts.for_each_query(|k, v| {
+        if err.is_some() {
+            return;
+        }
+        let val = v.as_ref();
+        if k.eq_ignore_ascii_case("type") {
+            match map_network(val) {
+                Ok(n) => node.network = n,
+                Err(e) => err = Some(e),
+            }
+        } else if k.eq_ignore_ascii_case("security") {
+            match map_security(val) {
+                Ok(s) => node.security = s,
+                Err(e) => err = Some(e),
+            }
+        } else if k.eq_ignore_ascii_case("headertype") {
+            header_type_http = val.eq_ignore_ascii_case("http");
+        } else if k.eq_ignore_ascii_case("path") {
+            node.path = v.into_owned();
+        } else if k.eq_ignore_ascii_case("host") {
+            if !val.is_empty() {
+                node.host = v.into_owned();
+                explicit_host = true;
+            }
+        } else if k.eq_ignore_ascii_case("servicename") {
+            node.set_service_name(v.into_owned());
+        } else if k.eq_ignore_ascii_case("sni") {
+            node.sni = v.into_owned();
+        } else if k.eq_ignore_ascii_case("fp") {
+            node.fingerprint = intern_fingerprint(val);
+        } else if k.eq_ignore_ascii_case("pbk") {
+            node.public_key = v.into_owned();
+        } else if k.eq_ignore_ascii_case("sid") {
+            node.short_id = v.into_owned();
+        } else if k.eq_ignore_ascii_case("flow") {
+            node.flow = intern_flow(val);
+        } else if k.eq_ignore_ascii_case("spx") {
+            node.set_spider_x(v.into_owned());
+        } else if k.eq_ignore_ascii_case("encryption") {
+            // `encryption=none` is the historical placeholder; anything else is real
+            // VLESS Encryption and forces the Xray engine.
+            node.set_encryption(v.into_owned());
+        } else if k.eq_ignore_ascii_case("alpn") {
+            node.set_alpn(alpn_list(val));
+        } else if k.eq_ignore_ascii_case("allowinsecure") || k.eq_ignore_ascii_case("insecure") {
+            if matches!(val, "1" | "true") {
+                allow_insecure = true;
+            }
+        }
+    });
+
+    if let Some(e) = err {
+        return Err(e);
+    }
 
     // Xray obfuscates plain TCP with a fake HTTP header; sing-box dropped that
     // transport, so a node relying on it would silently fail to handshake.
-    if node.network == Network::Tcp && get("headertype").eq_ignore_ascii_case("http") {
+    if node.network == Network::Tcp && header_type_http {
         return Err(AppError::msg(
             "obfs «headerType=http» поверх TCP не поддерживается ядром sing-box",
         ));
     }
 
-    node.path = get("path").to_string();
-    node.host = if !get("host").is_empty() {
-        get("host").to_string()
-    } else {
-        get("sni").to_string()
-    };
-    node.service_name = get("servicename").to_string();
-    node.sni = get("sni").to_string();
-    node.fingerprint = get("fp").to_string();
-    node.public_key = get("pbk").to_string();
-    node.short_id = get("sid").to_string();
-    node.flow = get("flow").to_string();
-    node.spider_x = get("spx").to_string();
-    // `encryption=none` is the historical placeholder; anything else is real
-    // VLESS Encryption and forces the Xray engine.
-    node.encryption = match get("encryption") {
-        "" | "none" => String::new(),
-        value => value.to_string(),
-    };
-    node.alpn = alpn_list(get("alpn"));
-    node.allow_insecure = matches!(get("allowinsecure"), "1" | "true")
-        || matches!(get("insecure"), "1" | "true");
+    // Non-TCP transports (WS/HTTP/HTTPUpgrade/XHTTP) default their Host header
+    // to `sni`; plain TCP has no transport Host header, so duplicating `sni`
+    // would only waste one heap String per node.
+    if !explicit_host && node.network != Network::Tcp && !node.sni.is_empty() {
+        node.host = node.sni.clone();
+    }
+    node.allow_insecure = allow_insecure;
 
     if node.security == Security::Reality && node.public_key.is_empty() {
         return Err(AppError::msg(
@@ -200,13 +282,13 @@ fn parse_vless(rest: &str) -> Result<ServerNode> {
     let mut node = ServerNode {
         id: new_id(),
         protocol: Protocol::Vless,
-        address: p.host,
+        address: p.host.clone(),
         port: p.port,
-        uuid: pct(&p.userinfo),
-        name: p.fragment,
+        uuid: pct(p.userinfo),
+        name: p.fragment.clone(),
         ..Default::default()
     };
-    apply_common_query(&mut node, &p.query)?;
+    apply_common_query(&mut node, &p)?;
     if node.name.is_empty() {
         node.name = fallback_name(&node);
     }
@@ -221,8 +303,24 @@ fn parse_veil(rest: &str) -> Result<ServerNode> {
     if p.userinfo.is_empty() {
         return Err(AppError::msg("в ссылке veil:// отсутствует пароль"));
     }
-    let get = |k: &str| p.query.get(k).map(String::as_str).unwrap_or("");
-    if !get("path").starts_with('/') {
+    let mut path = String::new();
+    let mut sni = String::new();
+    let mut fingerprint = Cow::Borrowed("");
+    let mut allow_insecure = false;
+    p.for_each_query(|k, v| {
+        if k.eq_ignore_ascii_case("path") {
+            path = v.into_owned();
+        } else if k.eq_ignore_ascii_case("sni") {
+            sni = v.into_owned();
+        } else if k.eq_ignore_ascii_case("fp") {
+            fingerprint = intern_fingerprint(v.as_ref());
+        } else if (k.eq_ignore_ascii_case("allowinsecure") || k.eq_ignore_ascii_case("insecure"))
+            && matches!(v.as_ref(), "1" | "true")
+        {
+            allow_insecure = true;
+        }
+    });
+    if !path.starts_with('/') {
         return Err(AppError::msg("в ссылке veil:// нет пути туннеля (path)"));
     }
     let mut node = ServerNode {
@@ -230,14 +328,13 @@ fn parse_veil(rest: &str) -> Result<ServerNode> {
         protocol: Protocol::Veil,
         address: p.host,
         port: p.port,
-        password: pct(&p.userinfo),
+        password: pct(p.userinfo),
         name: p.fragment,
-        path: get("path").to_string(),
-        sni: get("sni").to_string(),
-        fingerprint: get("fp").to_string(),
+        path,
+        sni,
+        fingerprint,
         security: Security::Tls,
-        allow_insecure: matches!(get("allowinsecure"), "1" | "true")
-            || matches!(get("insecure"), "1" | "true"),
+        allow_insecure,
         ..Default::default()
     };
     if node.name.is_empty() {
@@ -254,13 +351,13 @@ fn parse_trojan(rest: &str) -> Result<ServerNode> {
     let mut node = ServerNode {
         id: new_id(),
         protocol: Protocol::Trojan,
-        address: p.host,
+        address: p.host.clone(),
         port: p.port,
-        password: pct(&p.userinfo),
-        name: p.fragment,
+        password: pct(p.userinfo),
+        name: p.fragment.clone(),
         ..Default::default()
     };
-    apply_common_query(&mut node, &p.query)?;
+    apply_common_query(&mut node, &p)?;
     // trojan is TLS-only by definition; links routinely omit `security=tls`.
     if node.security == Security::None {
         node.security = Security::Tls;
@@ -331,24 +428,53 @@ fn split_hysteria2_ports(rest: &str) -> (String, Vec<String>) {
 fn parse_hysteria2(rest: &str) -> Result<ServerNode> {
     let (rest, mut hop_ports) = split_hysteria2_ports(rest);
     let p = split_uri(&rest)?;
-    let get = |k: &str| p.query.get(k).map(String::as_str).unwrap_or("");
 
-    // Панели пишут диапазоны и в query: `mport` у v2rayN, `ports` у NekoBox.
-    for key in ["mport", "ports"] {
-        if !get(key).is_empty() {
-            for range in parse_port_ranges(get(key))? {
-                if !hop_ports.contains(&range) {
-                    hop_ports.push(range);
+    let mut sni = String::new();
+    let mut allow_insecure = false;
+    let mut alpn = Vec::new();
+    let mut raw_obfs = String::new();
+    let mut obfs_password = String::new();
+    let mut err: Option<AppError> = None;
+
+    p.for_each_query(|k, v| {
+        if err.is_some() {
+            return;
+        }
+        if k.eq_ignore_ascii_case("mport") || k.eq_ignore_ascii_case("ports") {
+            if !v.is_empty() {
+                match parse_port_ranges(v.as_ref()) {
+                    Ok(ranges) => {
+                        for range in ranges {
+                            if !hop_ports.contains(&range) {
+                                hop_ports.push(range);
+                            }
+                        }
+                    }
+                    Err(e) => err = Some(e),
                 }
             }
+        } else if k.eq_ignore_ascii_case("obfs-password") {
+            obfs_password = v.into_owned();
+        } else if k.eq_ignore_ascii_case("obfs") {
+            raw_obfs = v.into_owned();
+        } else if k.eq_ignore_ascii_case("sni") {
+            sni = v.into_owned();
+        } else if (k.eq_ignore_ascii_case("insecure") || k.eq_ignore_ascii_case("allowinsecure"))
+            && matches!(v.as_ref(), "1" | "true")
+        {
+            allow_insecure = true;
+        } else if k.eq_ignore_ascii_case("alpn") {
+            alpn = alpn_list(v.as_ref());
         }
+    });
+    if let Some(e) = err {
+        return Err(e);
     }
 
     // Обфускацию нельзя молча выбросить: сервер с salamander просто не отвечает
     // клиенту без него, и туннель выглядит подключённым, но мёртв — каждое
     // соединение висит до таймаута. Другие типы ядро не умеет — честный отказ.
-    let obfs_password = get("obfs-password").to_string();
-    let obfs = match get("obfs").trim().to_lowercase().as_str() {
+    let obfs = match raw_obfs.trim().to_lowercase().as_str() {
         // Пароль без типа — тоже salamander: других типов у Hysteria2 нет, а
         // некоторые панели пишут только obfs-password.
         "" | "none" => {
@@ -376,18 +502,17 @@ fn parse_hysteria2(rest: &str) -> Result<ServerNode> {
         protocol: Protocol::Hysteria2,
         address: p.host,
         port: p.port,
-        password: pct(&p.userinfo),
+        password: pct(p.userinfo),
         name: p.fragment,
         security: Security::Tls,
-        sni: get("sni").to_string(),
-        allow_insecure: matches!(get("insecure"), "1" | "true")
-            || matches!(get("allowinsecure"), "1" | "true"),
-        alpn: alpn_list(get("alpn")),
-        obfs,
-        obfs_password,
-        hop_ports,
+        sni,
+        allow_insecure,
         ..Default::default()
     };
+    node.set_alpn(alpn);
+    node.set_obfs(obfs);
+    node.set_obfs_password(obfs_password);
+    node.set_hop_ports(hop_ports);
     if node.name.is_empty() {
         node.name = fallback_name(&node);
     }
@@ -398,9 +523,20 @@ fn parse_tuic(rest: &str) -> Result<ServerNode> {
     let p = split_uri(rest)?;
     let (uuid, password) = match p.userinfo.split_once(':') {
         Some((u, pw)) => (pct(u), pct(pw)),
-        None => (pct(&p.userinfo), String::new()),
+        None => (pct(p.userinfo), String::new()),
     };
-    let get = |k: &str| p.query.get(k).map(String::as_str).unwrap_or("");
+    let mut sni = String::new();
+    let mut allow_insecure = false;
+    let mut alpn = Vec::new();
+    p.for_each_query(|k, v| {
+        if k.eq_ignore_ascii_case("sni") {
+            sni = v.into_owned();
+        } else if k.eq_ignore_ascii_case("allow_insecure") && matches!(v.as_ref(), "1" | "true") {
+            allow_insecure = true;
+        } else if k.eq_ignore_ascii_case("alpn") {
+            alpn = alpn_list(v.as_ref());
+        }
+    });
     let mut node = ServerNode {
         id: new_id(),
         protocol: Protocol::Tuic,
@@ -410,11 +546,11 @@ fn parse_tuic(rest: &str) -> Result<ServerNode> {
         password,
         name: p.fragment,
         security: Security::Tls,
-        sni: get("sni").to_string(),
-        allow_insecure: matches!(get("allow_insecure"), "1" | "true"),
-        alpn: alpn_list(get("alpn")),
+        sni,
+        allow_insecure,
         ..Default::default()
     };
+    node.set_alpn(alpn);
     if node.name.is_empty() {
         node.name = fallback_name(&node);
     }
@@ -475,11 +611,11 @@ fn parse_shadowsocks(rest: &str) -> Result<ServerNode> {
         protocol: Protocol::Shadowsocks,
         address: host,
         port,
-        method,
         password,
         name,
         ..Default::default()
     };
+    node.set_method(method);
     if node.name.is_empty() {
         node.name = fallback_name(&node);
     }
@@ -507,25 +643,29 @@ fn parse_vmess(rest: &str) -> Result<ServerNode> {
     let port = u16::try_from(num("port"))
         .map_err(|_| AppError::msg("некорректный порт в vmess://"))?;
 
+    let network = map_network(&s("net"))?;
+    let path = s("path");
     let mut node = ServerNode {
         id: new_id(),
         protocol: Protocol::Vmess,
         address: s("add"),
         port,
         uuid: s("id"),
-        alter_id: num("aid") as u16,
-        vmess_security: s("scy"),
         name: s("ps"),
-        network: map_network(&s("net"))?,
+        network,
         security: map_security(&s("tls"))?,
-        path: s("path"),
+        path: path.clone(),
         host: s("host"),
-        service_name: s("path"),
         sni: s("sni"),
-        fingerprint: s("fp"),
-        alpn: alpn_list(&s("alpn")),
+        fingerprint: intern_fingerprint(&s("fp")),
         ..Default::default()
     };
+    node.set_alter_id(num("aid") as u16);
+    node.set_vmess_security(s("scy"));
+    if network == Network::Grpc {
+        node.set_service_name(path);
+    }
+    node.set_alpn(alpn_list(&s("alpn")));
 
     if node.network == Network::Tcp && s("type").eq_ignore_ascii_case("http") {
         return Err(AppError::msg(
@@ -594,15 +734,14 @@ fn parse_warp(rest: &str) -> Result<ServerNode> {
 /// WireGuard peer, credentials and all.
 fn parse_wireguard(rest: &str) -> Result<ServerNode> {
     let parts = split_uri(rest)?;
-    let q = &parts.query;
     let first = |keys: &[&str]| -> String {
         keys.iter()
-            .find_map(|k| q.get(*k))
-            .cloned()
+            .find_map(|k| parts.query_get(k))
+            .map(Cow::into_owned)
             .unwrap_or_default()
     };
 
-    let private_key = pct(&parts.userinfo);
+    let private_key = pct(parts.userinfo);
     if private_key.is_empty() {
         return Err(AppError::msg("в ссылке нет приватного ключа"));
     }
@@ -614,13 +753,13 @@ fn parse_wireguard(rest: &str) -> Result<ServerNode> {
     let mut node = ServerNode {
         id: new_id(),
         protocol: Protocol::Wireguard,
-        address: parts.host,
+        address: parts.host.clone(),
         port: parts.port,
-        private_key,
-        peer_public_key,
-        reserved: parse_reserved(&first(&["reserved"])),
         ..Default::default()
     };
+    node.set_private_key(private_key);
+    node.set_peer_public_key(peer_public_key);
+    node.set_reserved(parse_reserved(&first(&["reserved"])));
 
     // `address=172.16.0.2/32,2606:4700:110::2/128`: the prefixes are implied by
     // the protocol, so only the addresses themselves are kept.
@@ -630,20 +769,20 @@ fn parse_wireguard(rest: &str) -> Result<ServerNode> {
             continue;
         }
         if address.contains(':') {
-            node.local_v6 = address.to_string();
+            node.set_local_v6(address);
         } else {
-            node.local_v4 = address.to_string();
+            node.set_local_v4(address);
         }
     }
-    if node.local_v4.is_empty() && node.local_v6.is_empty() {
+    if node.local_v4().is_empty() && node.local_v6().is_empty() {
         return Err(AppError::msg("в ссылке нет адреса интерфейса (address)"));
     }
 
     if let Ok(mtu) = first(&["mtu"]).parse::<u16>() {
-        node.mtu = mtu;
+        node.set_mtu(mtu);
     }
     if let Ok(keepalive) = first(&["keepalive", "persistent_keepalive"]).parse::<u16>() {
-        node.keepalive = keepalive;
+        node.set_keepalive(keepalive);
     }
 
     node.name = if parts.fragment.is_empty() {
@@ -746,68 +885,67 @@ fn wg_conf_node(text: &str) -> Result<ServerNode> {
         let original_key = key.trim();
         let key = original_key.to_ascii_lowercase();
         let value = value.trim();
-        let awg = std::sync::Arc::make_mut(&mut node.awg);
 
         match section {
             Section::Interface => match key.as_str() {
-                "privatekey" => node.private_key = value.to_string(),
+                "privatekey" => node.set_private_key(value),
                 "address" => {
                     for address in value.split(',') {
                         let address = address.trim().split('/').next().unwrap_or("").trim();
                         if address.contains(':') {
-                            if node.local_v6.is_empty() {
-                                node.local_v6 = address.to_string();
+                            if node.local_v6().is_empty() {
+                                node.set_local_v6(address);
                             }
-                        } else if !address.is_empty() && node.local_v4.is_empty() {
-                            node.local_v4 = address.to_string();
+                        } else if !address.is_empty() && node.local_v4().is_empty() {
+                            node.set_local_v4(address);
                         }
                     }
                 }
-                "mtu" => node.mtu = conf_number(original_key, value)?,
-                "jc" => awg.jc = conf_number(original_key, value)?,
-                "jmin" => awg.jmin = conf_number(original_key, value)?,
-                "jmax" => awg.jmax = conf_number(original_key, value)?,
-                "s1" => awg.s1 = conf_number(original_key, value)?,
-                "s2" => awg.s2 = conf_number(original_key, value)?,
-                "s3" => awg.s3 = conf_number(original_key, value)?,
-                "s4" => awg.s4 = conf_number(original_key, value)?,
-                "h1" => awg.h1 = value.to_string(),
-                "h2" => awg.h2 = value.to_string(),
-                "h3" => awg.h3 = value.to_string(),
-                "h4" => awg.h4 = value.to_string(),
-                "i1" => awg.i1 = value.to_string(),
-                "i2" => awg.i2 = value.to_string(),
-                "i3" => awg.i3 = value.to_string(),
-                "i4" => awg.i4 = value.to_string(),
-                "i5" => awg.i5 = value.to_string(),
-                "headerprotectionkey" => awg.header_protection_key = value.to_string(),
-                "contentpaddingaddition" => awg.content_padding_addition = value.to_string(),
-                "rekeyaftertime" => awg.rekey_after_time = value.to_string(),
-                "rekeytimeout" => awg.rekey_timeout = value.to_string(),
-                "rejectaftertime" => awg.reject_after_time = value.to_string(),
-                "keepalivetimeout" => awg.keepalive_timeout = value.to_string(),
-                "maxhandshakeattempts" => awg.max_handshake_attempts = value.to_string(),
-                "randomtrailers" => awg.random_trailers = conf_flag(value),
-                "disablecookies" => awg.disable_cookies = conf_flag(value),
+                "mtu" => node.set_mtu(conf_number(original_key, value)?),
+                "jc" => node.awg_mut().jc = conf_number(original_key, value)?,
+                "jmin" => node.awg_mut().jmin = conf_number(original_key, value)?,
+                "jmax" => node.awg_mut().jmax = conf_number(original_key, value)?,
+                "s1" => node.awg_mut().s1 = conf_number(original_key, value)?,
+                "s2" => node.awg_mut().s2 = conf_number(original_key, value)?,
+                "s3" => node.awg_mut().s3 = conf_number(original_key, value)?,
+                "s4" => node.awg_mut().s4 = conf_number(original_key, value)?,
+                "h1" => node.awg_mut().h1 = value.to_string(),
+                "h2" => node.awg_mut().h2 = value.to_string(),
+                "h3" => node.awg_mut().h3 = value.to_string(),
+                "h4" => node.awg_mut().h4 = value.to_string(),
+                "i1" => node.awg_mut().i1 = value.to_string(),
+                "i2" => node.awg_mut().i2 = value.to_string(),
+                "i3" => node.awg_mut().i3 = value.to_string(),
+                "i4" => node.awg_mut().i4 = value.to_string(),
+                "i5" => node.awg_mut().i5 = value.to_string(),
+                "headerprotectionkey" => node.awg_mut().header_protection_key = value.to_string(),
+                "contentpaddingaddition" => node.awg_mut().content_padding_addition = value.to_string(),
+                "rekeyaftertime" => node.awg_mut().rekey_after_time = value.to_string(),
+                "rekeytimeout" => node.awg_mut().rekey_timeout = value.to_string(),
+                "rejectaftertime" => node.awg_mut().reject_after_time = value.to_string(),
+                "keepalivetimeout" => node.awg_mut().keepalive_timeout = value.to_string(),
+                "maxhandshakeattempts" => node.awg_mut().max_handshake_attempts = value.to_string(),
+                "randomtrailers" => node.awg_mut().random_trailers = conf_flag(value),
+                "disablecookies" => node.awg_mut().disable_cookies = conf_flag(value),
                 _ => {}
             },
             // A client tunnel has one peer; any further ones would be routes
             // the app does not model.
             Section::Peer if peers == 1 => match key.as_str() {
-                "publickey" => node.peer_public_key = value.to_string(),
-                "presharedkey" => node.pre_shared_key = value.to_string(),
+                "publickey" => node.set_peer_public_key(value),
+                "presharedkey" => node.set_pre_shared_key(value),
                 "endpoint" => endpoint = value.to_string(),
                 "persistentkeepalive" => {
                     if value.eq_ignore_ascii_case("off") {
-                        node.keepalive = 0;
+                        node.set_keepalive(0);
                     } else if let Ok(seconds) = value.parse::<u16>() {
-                        node.keepalive = seconds;
+                        node.set_keepalive(seconds);
                     } else if value.contains('-') {
                         // AmneziaWG 3.x re-picks the interval from a range;
                         // its low end serves wherever one number is needed.
-                        awg.keepalive_range = value.to_string();
+                        node.awg_mut().keepalive_range = value.to_string();
                         let low = value.split('-').next().unwrap_or("").trim();
-                        node.keepalive = low.parse().unwrap_or(0);
+                        node.set_keepalive(low.parse().unwrap_or(0));
                     } else {
                         return Err(AppError::msg(format!(
                             "некорректное значение PersistentKeepalive = {value}"
@@ -820,23 +958,23 @@ fn wg_conf_node(text: &str) -> Result<ServerNode> {
         }
     }
 
-    if node.private_key.is_empty() {
+    if node.private_key().is_empty() {
         return Err(AppError::msg("в конфигурации нет приватного ключа (PrivateKey)"));
     }
-    if node.peer_public_key.is_empty() {
+    if node.peer_public_key().is_empty() {
         return Err(AppError::msg("в конфигурации нет публичного ключа сервера (PublicKey)"));
     }
     if endpoint.is_empty() {
         return Err(AppError::msg("в конфигурации нет адреса сервера (Endpoint)"));
     }
-    if node.local_v4.is_empty() && node.local_v6.is_empty() {
+    if node.local_v4().is_empty() && node.local_v6().is_empty() {
         return Err(AppError::msg("в конфигурации нет адреса интерфейса (Address)"));
     }
     let (host, port) = split_host_port(&endpoint)?;
     node.address = host;
     node.port = port;
 
-    if !node.awg.is_empty() {
+    if !node.awg().is_empty() {
         node.protocol = Protocol::Amneziawg;
     }
     Ok(node)
@@ -865,7 +1003,7 @@ fn parse_wg_confs(text: &str) -> ParseReport {
                 if node.name.is_empty() {
                     node.name = fallback_name(&node);
                 }
-                node.raw_link = document.to_string();
+                node.set_raw_link(document);
                 nodes.push(node);
             }
             Err(e) => errors.push((truncate(document.lines().next().unwrap_or(""), 90), e.to_string())),
@@ -1027,22 +1165,22 @@ fn parse_masque_outbound(outbound: &Value, name: &str) -> Result<ServerNode> {
         protocol: Protocol::Masque,
         address,
         port,
-        username,
         password,
         security: Security::Tls,
         sni: text(&tls["serverName"]),
-        alpn: json_alpn(&tls["alpn"]),
-        fingerprint: text(&tls["fingerprint"]),
+        fingerprint: intern_fingerprint(&text(&tls["fingerprint"])),
         path: text(&masque["path"]),
         host: text(&masque["host"]),
         ..Default::default()
     };
+    node.set_username(username);
+    node.set_alpn(json_alpn(&tls["alpn"]));
     if node.name.is_empty() {
         node.name = fallback_name(&node);
     }
     // No share-link format exists for MASQUE; the outbound itself, wrapped as
     // a one-server config, is what pasting back into the app understands.
-    node.raw_link = serde_json::json!({ "remarks": node.name, "outbounds": [outbound] }).to_string();
+    node.set_raw_link(serde_json::json!({ "remarks": node.name, "outbounds": [outbound] }).to_string());
     Ok(node)
 }
 
@@ -1110,7 +1248,8 @@ pub fn parse_link(raw: &str) -> Result<ServerNode> {
         .split_once("://")
         .ok_or_else(|| AppError::msg("строка не похожа на ссылку (нет «://»)"))?;
 
-    let mut node = match scheme.to_lowercase().as_str() {
+    let scheme_lower = scheme.to_ascii_lowercase();
+    let mut node = match scheme_lower.as_str() {
         "vless" => parse_vless(rest),
         "vmess" => parse_vmess(rest),
         "trojan" => parse_trojan(rest),
@@ -1124,7 +1263,12 @@ pub fn parse_link(raw: &str) -> Result<ServerNode> {
         other => Err(AppError::msg(format!("протокол «{other}» не поддерживается"))),
     }?;
 
-    node.raw_link = link.to_string();
+    // Only `vpn://` (AmneziaWG profile / .conf) needs its verbatim link kept;
+    // standard URI schemes are reconstructed on demand by `ServerNode::share_link`
+    // so thousands of FREE nodes do not each hold a 300–500 byte duplicate link.
+    if scheme_lower == "vpn" {
+        node.set_raw_link(link);
+    }
     Ok(node)
 }
 
@@ -1209,16 +1353,16 @@ pub fn parse_subscription(body: &str) -> ParseReport {
         return parse_wg_confs(document);
     }
 
-    let text = match b64_decode(body) {
+    let text: Cow<'_, str> = match b64_decode(body) {
         Some(bytes) => {
             let decoded = String::from_utf8_lossy(&bytes).into_owned();
             if decoded.contains("://") {
-                decoded
+                Cow::Owned(decoded)
             } else {
-                body.to_string()
+                Cow::Borrowed(body)
             }
         }
-        None => body.to_string(),
+        None => Cow::Borrowed(body),
     };
 
     let mut nodes = Vec::new();
@@ -1276,7 +1420,7 @@ mod tests {
             "ss://{}@1.2.3.4:8388#x",
             URL_SAFE_NO_PAD.encode("chacha20-poly1305:secret")
         );
-        assert_eq!(parse_link(&sip002).unwrap().method, "chacha20-ietf-poly1305");
+        assert_eq!(parse_link(&sip002).unwrap().method(), "chacha20-ietf-poly1305");
     }
 
     #[test]
@@ -1352,8 +1496,8 @@ mod tests {
              &spx=%2Fb2aa52cfbd7e55f&type=tcp#n",
         )
         .unwrap();
-        assert!(n.encryption.starts_with("mlkem768x25519plus"));
-        assert_eq!(n.spider_x, "/b2aa52cfbd7e55f");
+        assert!(n.encryption().starts_with("mlkem768x25519plus"));
+        assert_eq!(n.spider_x(), "/b2aa52cfbd7e55f");
         assert!(n.needs_xray());
     }
 
@@ -1393,8 +1537,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(n.protocol, Protocol::Hysteria2);
-        assert_eq!(n.obfs, "salamander");
-        assert_eq!(n.obfs_password, "rain");
+        assert_eq!(n.obfs(), "salamander");
+        assert_eq!(n.obfs_password(), "rain");
         assert!(n.allow_insecure);
     }
 
@@ -1402,8 +1546,8 @@ mod tests {
     fn hysteria2_obfs_password_alone_still_means_salamander() {
         // Единственный существующий тип; часть панелей тип не пишет вовсе.
         let n = parse_link("hysteria2://p@h:443?obfs-password=rain#x").unwrap();
-        assert_eq!(n.obfs, "salamander");
-        assert_eq!(n.obfs_password, "rain");
+        assert_eq!(n.obfs(), "salamander");
+        assert_eq!(n.obfs_password(), "rain");
     }
 
     #[test]
@@ -1424,7 +1568,7 @@ mod tests {
     fn hysteria2_mport_becomes_hop_ranges() {
         let n = parse_link("hysteria2://p@h:443?mport=443,20000-50000#x").unwrap();
         assert_eq!(n.port, 443);
-        assert_eq!(n.hop_ports, vec!["443:443".to_string(), "20000:50000".to_string()]);
+        assert_eq!(n.hop_ports(), &["443:443".to_string(), "20000:50000".to_string()]);
     }
 
     #[test]
@@ -1432,18 +1576,18 @@ mod tests {
         // Форма официального клиента: диапазоны прямо в адресе.
         let n = parse_link("hysteria2://p@h.tld:443,20000-50000?sni=h.tld#x").unwrap();
         assert_eq!(n.port, 443);
-        assert_eq!(n.hop_ports, vec!["443:443".to_string(), "20000:50000".to_string()]);
+        assert_eq!(n.hop_ports(), &["443:443".to_string(), "20000:50000".to_string()]);
 
         // Обычная ссылка с одним портом через переписыватель не меняется.
         let plain = parse_link("hysteria2://p@h.tld:443?sni=h.tld#x").unwrap();
         assert_eq!(plain.port, 443);
-        assert!(plain.hop_ports.is_empty());
+        assert!(plain.hop_ports().is_empty());
 
         // IPv6-литерал не принимается за список портов.
         let v6 = parse_link("hysteria2://p@[2001:db8::1]:443#x").unwrap();
         assert_eq!(v6.address, "2001:db8::1");
         assert_eq!(v6.port, 443);
-        assert!(v6.hop_ports.is_empty());
+        assert!(v6.hop_ports().is_empty());
     }
 
     #[test]
@@ -1457,7 +1601,7 @@ mod tests {
 
         let hop = parse_link("hysteria2://p@h.tld:443,20000-50000/?sni=h.tld#x").unwrap();
         assert_eq!(hop.port, 443);
-        assert_eq!(hop.hop_ports.len(), 2);
+        assert_eq!(hop.hop_ports().len(), 2);
 
         // Слэш в base64 логина shadowsocks — часть логина, а не путь.
         let ss = parse_link("ss://YWVzLTI1Ni1nY206cGFz/w@1.2.3.4:8388#x");
@@ -1468,7 +1612,7 @@ mod tests {
     fn parses_sip002_shadowsocks() {
         let creds = URL_SAFE_NO_PAD.encode("aes-256-gcm:secret");
         let n = parse_link(&format!("ss://{creds}@1.2.3.4:8388#SS")).unwrap();
-        assert_eq!(n.method, "aes-256-gcm");
+        assert_eq!(n.method(), "aes-256-gcm");
         assert_eq!(n.password, "secret");
         assert_eq!(n.port, 8388);
     }
@@ -1550,7 +1694,7 @@ mod tests {
         assert_eq!(n.address, "188.114.98.0");
         assert_eq!(n.port, 955);
         assert_eq!(n.name, "Мой WARP");
-        assert!(n.private_key.is_empty());
+        assert!(n.private_key().is_empty());
     }
 
     #[test]
@@ -1586,13 +1730,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(n.protocol, Protocol::Wireguard);
-        assert_eq!(n.private_key, "cHJpdmF0ZQ==");
-        assert_eq!(n.peer_public_key, "cHVibGlj");
+        assert_eq!(n.private_key(), "cHJpdmF0ZQ==");
+        assert_eq!(n.peer_public_key(), "cHVibGlj");
         // Префиксы подразумеваются протоколом, в модели живут голые адреса.
-        assert_eq!(n.local_v4, "10.7.0.2");
-        assert_eq!(n.local_v6, "fd00::2");
-        assert_eq!(n.reserved, vec![1, 2, 3]);
-        assert_eq!(n.mtu, 1420);
+        assert_eq!(n.local_v4(), "10.7.0.2");
+        assert_eq!(n.local_v6(), "fd00::2");
+        assert_eq!(n.reserved(), &[1, 2, 3]);
+        assert_eq!(n.mtu(), 1420);
         assert_eq!(n.name, "WG");
     }
 
@@ -1657,14 +1801,14 @@ PersistentKeepalive = 15-25
         assert_eq!(n.name, "nl-awg - ivy");
         assert_eq!(n.address, "nl.example.com");
         assert_eq!(n.port, 51820);
-        assert_eq!(n.private_key, "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=");
-        assert_eq!(n.peer_public_key, "HIgo9xNzJMWLKASShiTqIybxZ0U3wGLiUeJ1PKf8ykw=");
-        assert_eq!(n.pre_shared_key, "FpCyhws9cxwWoV4xELtfJvjJN+zQVRPISllRWgeopVE=");
-        assert_eq!(n.local_v4, "10.8.1.2");
-        assert_eq!(n.local_v6, "fd42::2");
-        assert_eq!(n.mtu, 1376);
+        assert_eq!(n.private_key(), "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=");
+        assert_eq!(n.peer_public_key(), "HIgo9xNzJMWLKASShiTqIybxZ0U3wGLiUeJ1PKf8ykw=");
+        assert_eq!(n.pre_shared_key(), "FpCyhws9cxwWoV4xELtfJvjJN+zQVRPISllRWgeopVE=");
+        assert_eq!(n.local_v4(), "10.8.1.2");
+        assert_eq!(n.local_v6(), "fd42::2");
+        assert_eq!(n.mtu(), 1376);
 
-        let a = &n.awg;
+        let a = n.awg();
         assert_eq!((a.jc, a.jmin, a.jmax), (4, 65, 220));
         assert_eq!((a.s1, a.s2, a.s3, a.s4), (87, 44, 21, 12));
         assert_eq!(a.h1, "463065432");
@@ -1678,9 +1822,9 @@ PersistentKeepalive = 15-25
         assert!(a.random_trailers && a.disable_cookies);
         // Диапазон keepalive живёт в AWG, нижняя граница — в обычном поле.
         assert_eq!(a.keepalive_range, "15-25");
-        assert_eq!(n.keepalive, 15);
+        assert_eq!(n.keepalive(), 15);
         // Ссылкой узла служит сам файл: его можно скопировать и вставить снова.
-        assert!(n.raw_link.starts_with("[Interface]"));
+        assert!(n.raw_link().starts_with("[Interface]"));
     }
 
     #[test]
@@ -1689,7 +1833,7 @@ PersistentKeepalive = 15-25
                     [Peer]\nPublicKey = pub\nEndpoint = [2001:db8::1]:51820\n";
         let n = &parse_subscription(conf).nodes[0];
         assert_eq!(n.protocol, Protocol::Wireguard);
-        assert!(n.awg.is_empty());
+        assert!(n.awg().is_empty());
         assert_eq!(n.address, "2001:db8::1");
         // Без комментария имя берётся из адреса, как у ссылок без фрагмента.
         assert_eq!(n.name, "2001:db8::1:51820");
@@ -1728,7 +1872,7 @@ PersistentKeepalive = 15-25
         let n = &report.nodes[1];
         assert_eq!(n.protocol, Protocol::Amneziawg);
         assert_eq!(n.name, "nl-awg - ivy");
-        assert_eq!(n.raw_link, link);
+        assert_eq!(n.raw_link(), link);
     }
 
     #[test]
@@ -1753,7 +1897,7 @@ PersistentKeepalive = 15-25
 
         let n = parse_link(&format!("vpn://{}", URL_SAFE_NO_PAD.encode(&packed))).unwrap();
         assert_eq!(n.protocol, Protocol::Amneziawg);
-        assert_eq!(n.awg.h3, "1345678901-1345679901");
+        assert_eq!(n.awg().h3, "1345678901-1345679901");
         // Комментарий в самом файле точнее названия профиля: он про клиента.
         assert_eq!(n.name, "nl-awg - ivy");
 
@@ -1817,15 +1961,15 @@ PersistentKeepalive = 15-25
         assert_eq!(n.address, "203.0.113.9");
         assert_eq!(n.port, 8443);
         assert_eq!(n.sni, "masque.example.test");
-        assert_eq!(n.alpn, vec!["h2".to_string()]);
-        assert_eq!(n.username, "ivy@example.test");
+        assert_eq!(n.alpn(), &["h2".to_string()]);
+        assert_eq!(n.username(), "ivy@example.test");
         assert_eq!(n.password, "pw-ivy");
         assert_eq!(n.path, "/.well-known/masque/ip/*/*/");
         assert_eq!(n.security, Security::Tls);
         assert!(n.needs_xray());
 
         // Ссылка узла — он сам одним конфигом: вставка возвращает тот же сервер.
-        let again = parse_subscription(&n.raw_link);
+        let again = parse_subscription(n.raw_link());
         assert_eq!(again.nodes.len(), 1, "{:?}", again.errors);
         assert_eq!(again.nodes[0].fingerprint_key(), n.fingerprint_key());
     }
@@ -1846,7 +1990,7 @@ PersistentKeepalive = 15-25
         })
         .to_string();
         let n = &parse_subscription(&body).nodes[0];
-        assert_eq!((n.username.as_str(), n.password.as_str()), ("ivy", "pw"));
+        assert_eq!((n.username(), n.password.as_str()), ("ivy", "pw"));
         assert_eq!(n.port, 443);
         assert_eq!(n.name, "h.example:443");
     }
@@ -1880,5 +2024,47 @@ PersistentKeepalive = 15-25
         // отвергнуть весь документ, а пустой просто означает «без метки».
         assert!(parse_reserved("1,2").is_empty());
         assert!(parse_reserved("").is_empty());
+    }
+
+    #[test]
+    fn share_link_round_trips_every_standard_protocol() {
+        let ss_creds = URL_SAFE_NO_PAD.encode("aes-256-gcm:secret");
+        let vmess_payload = STANDARD_NO_PAD.encode(
+            serde_json::json!({
+                "v": "2", "ps": "VM", "add": "vm.example", "port": 443,
+                "id": "uuid-2", "aid": 0, "net": "ws", "path": "/ws",
+                "host": "vm.example", "tls": "tls", "sni": "vm.example"
+            })
+            .to_string(),
+        );
+        let links = [
+            "vless://b831381d-6324-4d53-ad4f-8cda48b30811@1.2.3.4:443?type=tcp&security=reality&pbk=PUBKEY&sid=ab12&fp=chrome&sni=www.microsoft.com&flow=xtls-rprx-vision&spx=%2F#%D0%A2%D0%BE%D0%BA%D0%B8%D0%BE".to_string(),
+            "trojan://p%40ss@real.host:443?type=ws&security=tls&path=%2Ftr&host=cdn.host&sni=real.host#Trojan".to_string(),
+            format!("vmess://{vmess_payload}"),
+            format!("ss://{ss_creds}@1.2.3.4:8388#SS"),
+            "hysteria2://pw@1.2.3.4:443?sni=example.com&insecure=1&obfs=salamander&obfs-password=rain&mport=443,20000-50000#HY2".to_string(),
+            "tuic://uuid-t:pw-t@1.2.3.4:443?sni=tuic.example&allow_insecure=1&alpn=h3#TUIC".to_string(),
+            "veil://pw-v@example.com:443?path=%2Fapi%2Fv1&sni=example.com&fp=chrome#Veil".to_string(),
+            "warp://188.114.98.0:955#WARP".to_string(),
+            "wireguard://cHJpdmF0ZQ==@10.0.0.1:51820?publickey=cHVibGlj&address=10.7.0.2/32,fd00::2/128&reserved=1,2,3&mtu=1420#WG".to_string(),
+        ];
+        for raw in &links {
+            let a = parse_link(raw).unwrap();
+            assert!(a.raw_link().is_empty(), "standard link should not store raw_link: {raw}");
+            let rebuilt = a.share_link();
+            let b = parse_link(&rebuilt).expect(&rebuilt);
+            assert_eq!(a.protocol, b.protocol, "{rebuilt}");
+            assert_eq!(a.address, b.address, "{rebuilt}");
+            assert_eq!(a.port, b.port, "{rebuilt}");
+            assert_eq!(a.name, b.name, "{rebuilt}");
+            assert_eq!(a.fingerprint_key(), b.fingerprint_key(), "{rebuilt}");
+            assert_eq!(a.sni, b.sni, "{rebuilt}");
+            assert_eq!(a.public_key, b.public_key, "{rebuilt}");
+            assert_eq!(a.short_id, b.short_id, "{rebuilt}");
+            assert_eq!(a.flow, b.flow, "{rebuilt}");
+            assert_eq!(a.obfs(), b.obfs(), "{rebuilt}");
+            assert_eq!(a.hop_ports(), b.hop_ports(), "{rebuilt}");
+            assert_eq!(a.reserved(), b.reserved(), "{rebuilt}");
+        }
     }
 }

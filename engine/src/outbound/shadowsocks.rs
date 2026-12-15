@@ -1,4 +1,4 @@
-//! Shadowsocks AEAD и Shadowsocks 2022 с AES-GCM.
+//! Shadowsocks AEAD и Shadowsocks 2022 (AES-GCM, ChaCha20-Poly1305, цепочки ключей EIH).
 //! Потоковые шифры без аутентификации изолированы в legacy.
 
 mod legacy;
@@ -28,18 +28,25 @@ const MAX_CHUNK: usize = 0x3fff;
 const MAX_WRITE_BATCH: usize = 64 * 1024;
 
 #[derive(Clone, Copy)]
-struct Cipher {
+pub(super) struct Cipher {
     alg: &'static aead::Algorithm,
-    key_len: usize,
+    pub(super) key_len: usize,
     sip022: bool,
+    pub(super) chacha: bool,
 }
 
 fn cipher_for(method: &str) -> Option<Cipher> {
     let sip022 = method.starts_with("2022-blake3-");
     Some(match method {
-        "chacha20-ietf-poly1305" | "chacha20-poly1305" => Cipher { alg: &aead::CHACHA20_POLY1305, key_len: 32, sip022 },
-        "aes-256-gcm" | "2022-blake3-aes-256-gcm" => Cipher { alg: &aead::AES_256_GCM, key_len: 32, sip022 },
-        "aes-128-gcm" | "2022-blake3-aes-128-gcm" => Cipher { alg: &aead::AES_128_GCM, key_len: 16, sip022 },
+        "chacha20-ietf-poly1305" | "chacha20-poly1305" | "2022-blake3-chacha20-poly1305" => {
+            Cipher { alg: &aead::CHACHA20_POLY1305, key_len: 32, sip022, chacha: true }
+        }
+        "aes-256-gcm" | "2022-blake3-aes-256-gcm" => {
+            Cipher { alg: &aead::AES_256_GCM, key_len: 32, sip022, chacha: false }
+        }
+        "aes-128-gcm" | "2022-blake3-aes-128-gcm" => {
+            Cipher { alg: &aead::AES_128_GCM, key_len: 16, sip022, chacha: false }
+        }
         _ => return None,
     })
 }
@@ -126,21 +133,24 @@ struct Shadowsocks {
     port: u16,
     cipher: Cipher,
     master: Vec<u8>,
+    eih: Vec<sip022::IdentityKey>,
 }
 
 impl Shadowsocks {
     pub fn new(o: &OutboundOpts) -> Result<Self, String> {
         let cipher = cipher_for(&o.method).ok_or_else(|| format!("shadowsocks: метод {} не поддержан", o.method))?;
+        let (master, eih) = if cipher.sip022 {
+            sip022::decode_keys(&o.password, cipher)?
+        } else {
+            (derive_key(&o.password, cipher.key_len), Vec::new())
+        };
         Ok(Self {
             tag: o.tag.clone(),
             server: o.server.clone(),
             port: o.server_port,
             cipher,
-            master: if cipher.sip022 {
-                sip022::decode_key(&o.password, cipher.key_len)?
-            } else {
-                derive_key(&o.password, cipher.key_len)
-            },
+            master,
+            eih,
         })
     }
 
@@ -173,6 +183,7 @@ impl Outbound for Shadowsocks {
             io: Box::new(crate::metrics::TrackedTcpStream::new(stream)),
             cipher: self.cipher,
             master: self.master.clone(),
+            eih: self.eih.clone(),
             sealer,
             salt_out: salt,
             address: Some(address),
@@ -190,7 +201,12 @@ impl Outbound for Shadowsocks {
     async fn dial_udp(&self, _: &Target) -> io::Result<Box<dyn PacketConn>> {
         let server = self.addr().await?;
         if self.cipher.sip022 {
-            return Ok(Box::new(sip022::Session::new(server, self.cipher, self.master.clone())?));
+            return Ok(Box::new(sip022::Session::new(
+                server,
+                self.cipher,
+                self.master.clone(),
+                self.eih.clone(),
+            )?));
         }
         Ok(Box::new(SsPacket {
             socket: udp_socket(server.is_ipv6())?,
@@ -205,6 +221,7 @@ struct SsStream {
     io: BoxStream,
     cipher: Cipher,
     master: Vec<u8>,
+    eih: Vec<sip022::IdentityKey>,
     sealer: Sealer,
     salt_out: Vec<u8>,
     address: Option<Vec<u8>>,
@@ -240,6 +257,7 @@ impl SsStream {
         };
         self.wbuf.extend_from_slice(&self.salt_out);
         if self.cipher.sip022 {
+            sip022::write_tcp_eih(&self.eih, &self.salt_out, &mut self.wbuf);
             return sip022::request(&mut self.sealer, address, data, &mut self.wbuf);
         }
         let room = MAX_CHUNK - address.len();
@@ -433,13 +451,24 @@ mod tests {
 
     #[test]
     fn stream_ciphers_require_an_explicit_method() {
-        for method in ["aes-256-cfb", "chacha20-ietf", "rc4-md5"] {
+        for method in [
+            "aes-128-cfb",
+            "aes-192-cfb",
+            "aes-256-cfb",
+            "aes-128-ctr",
+            "aes-192-ctr",
+            "aes-256-ctr",
+            "chacha20-ietf",
+            "xchacha20",
+            "rc4-md5",
+        ] {
             let opts = OutboundOpts { method: method.into(), ..Default::default() };
             assert_eq!(build(&opts).unwrap().kind(), "shadowsocks");
             assert_eq!(legacy_shadowsocks_method(method), Some(method));
             assert!(cipher_for(method).is_none());
         }
         assert_eq!(legacy_shadowsocks_method("chacha20-ietf-poly1305"), None);
+        assert!(cipher_for("2022-blake3-chacha20-poly1305").is_some_and(|c| c.sip022 && c.chacha));
         assert!(build(&OutboundOpts { method: "unknown".into(), ..Default::default() }).is_err());
     }
 

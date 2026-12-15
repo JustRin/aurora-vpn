@@ -96,6 +96,23 @@ fn sanitize_tag(name: &str, index: usize) -> String {
     }
 }
 
+/// Уникальный тег для узла, добавляемого в уже работающий `aura-engine` на лету.
+pub fn dynamic_tag(node: &ServerNode) -> String {
+    let prefix: String = node
+        .id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    let base = sanitize_tag(&node.name, 0);
+    let suffix = base.strip_prefix("0-").unwrap_or(&base);
+    if prefix.is_empty() {
+        format!("dyn-{suffix}")
+    } else {
+        format!("dyn-{prefix}-{suffix}")
+    }
+}
+
 /// Expand a DNS address into sing-box's typed server object.
 ///
 /// Accepts a bare IP (`1.1.1.1`), an explicit scheme (`tls://`, `https://`,
@@ -953,15 +970,16 @@ mod tests {
     fn aura_names_the_nodes_it_cannot_carry() {
         let tls = |name: &str, id: &str| ServerNode { security: Security::Tls, public_key: String::new(), ..node(name, id) };
         let plain = tls("Plain", "p");
-        let grpc = ServerNode { network: crate::model::Network::Grpc, service_name: "svc".into(), ..tls("Grpc", "g") };
+        let mut grpc = ServerNode { network: crate::model::Network::Grpc, ..tls("Grpc", "g") };
+        grpc.set_service_name("svc");
         let tuic = ServerNode { protocol: Protocol::Tuic, password: "pw".into(), ..tls("Tuic", "t") };
-        let wg = ServerNode {
+        let mut wg = ServerNode {
             protocol: Protocol::Wireguard,
-            private_key: "cGtleXBrZXlwa2V5cGtleXBrZXlwa2V5cGtleXBrZXk=".into(),
-            peer_public_key: "cGVlcnBlZXJwZWVycGVlcnBlZXJwZWVycGVlcnBlZXI=".into(),
-            local_v4: "172.16.0.2".into(),
             ..tls("Wg", "w")
         };
+        wg.set_private_key("cGtleXBrZXlwa2V5cGtleXBrZXlwa2V5cGtleXBrZXk=");
+        wg.set_peer_public_key("cGVlcnBlZXJwZWVycGVlcnBlZXJwZWVycGVlcnBlZXI=");
+        wg.set_local_v4("172.16.0.2");
         let http = ServerNode { network: crate::model::Network::Http, path: "/test".into(), ..tls("Http", "h") };
         let cfg = build_for_nodes(vec![plain, grpc, tuic, wg, http], HashMap::new());
         let path = std::env::temp_dir().join(format!("aura-check-{}.json", std::process::id()));
@@ -969,10 +987,10 @@ mod tests {
         let skipped = aura_engine::check(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         let tags: Vec<&str> = skipped.iter().map(|(tag, _)| tag.as_str()).collect();
-        for expected in ["2-Tuic", "3-Wg"] {
+        for expected in ["3-Wg"] {
             assert!(tags.contains(&expected), "{expected}: {tags:?}");
         }
-        for supported in ["0-Plain", "1-Grpc", "4-Http"] {
+        for supported in ["0-Plain", "1-Grpc", "2-Tuic", "4-Http"] {
             assert!(cfg["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == supported));
             assert!(!tags.contains(&supported), "{tags:?}");
         }
@@ -1637,19 +1655,20 @@ mod tests {
     // ------------------------------------------------------------------ warp
 
     fn warp_node(name: &str, id: &str) -> ServerNode {
-        ServerNode {
+        let mut node = ServerNode {
             id: id.into(),
             name: name.into(),
             protocol: Protocol::Wireguard,
             address: "162.159.192.1".into(),
             port: 2408,
-            private_key: "priv".into(),
-            peer_public_key: "peer".into(),
-            local_v4: "172.16.0.2".into(),
-            local_v6: "2606:4700:110::2".into(),
-            reserved: vec![1, 2, 3],
             ..Default::default()
-        }
+        };
+        node.set_private_key("priv");
+        node.set_peer_public_key("peer");
+        node.set_local_v4("172.16.0.2");
+        node.set_local_v6("2606:4700:110::2");
+        node.set_reserved(vec![1, 2, 3]);
+        node
     }
 
     fn build_with_warp(nodes: Vec<ServerNode>, chain: Option<ServerNode>) -> Value {
@@ -1772,31 +1791,34 @@ mod tests {
     // ------------------------------------------------------------ amneziawg / masque
 
     fn awg_node(name: &str, id: &str) -> ServerNode {
-        ServerNode {
-            protocol: Protocol::Amneziawg,
-            awg: crate::model::AwgParams {
+        let mut node = warp_node(name, id);
+        node.protocol = Protocol::Amneziawg;
+        node.set_awg(
+            crate::model::AwgParams {
                 jc: 4,
                 jmin: 40,
                 jmax: 70,
                 h3: "100-200".into(),
                 ..Default::default()
-            }.into(),
-            ..warp_node(name, id)
-        }
+            }
+            .into(),
+        );
+        node
     }
 
     fn masque_node(name: &str, id: &str) -> ServerNode {
-        ServerNode {
+        let mut node = ServerNode {
             id: id.into(),
             name: name.into(),
             protocol: Protocol::Masque,
             address: "203.0.113.9".into(),
             port: 8443,
             security: Security::Tls,
-            username: "ivy@example.test".into(),
             password: "pw".into(),
             ..Default::default()
-        }
+        };
+        node.set_username("ivy@example.test");
+        node
     }
 
     #[test]
@@ -1887,7 +1909,7 @@ mod tests {
     #[test]
     fn aura_native_renders_xhttp_vless_encryption_and_masque_without_xray() {
         let k32 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        let vless_enc = ServerNode {
+        let mut vless_enc = ServerNode {
             id: "ve".into(),
             name: "VLESS-Enc".into(),
             protocol: Protocol::Vless,
@@ -1899,9 +1921,9 @@ mod tests {
             public_key: k32.into(),
             short_id: "79a1".into(),
             flow: "xtls-rprx-vision".into(),
-            encryption: format!("mlkem768x25519plus.native.0rtt.{k32}"),
             ..Default::default()
         };
+        vless_enc.set_encryption(format!("mlkem768x25519plus.native.0rtt.{k32}"));
         let xhttp = ServerNode {
             id: "xh".into(),
             name: "XHTTP".into(),
@@ -1916,7 +1938,7 @@ mod tests {
             sni: "cdn.example.test".into(),
             ..Default::default()
         };
-        let masque = ServerNode {
+        let mut masque = ServerNode {
             id: "mq".into(),
             name: "MASQUE".into(),
             protocol: Protocol::Masque,
@@ -1924,12 +1946,12 @@ mod tests {
             port: 8443,
             security: Security::Tls,
             sni: "masque.example.test".into(),
-            alpn: vec!["h3".into()],
             path: "/.well-known/masque/ip/*/*/".into(),
-            username: "ivy".into(),
             password: "secret".into(),
             ..Default::default()
         };
+        masque.set_alpn(vec!["h3".into()]);
+        masque.set_username("ivy");
         let nodes = vec![vless_enc, xhttp, masque];
         let settings = Settings::default();
         let split = SplitConfig::default();

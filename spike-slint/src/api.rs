@@ -4,7 +4,7 @@
 //! command that held one across `.await` would not be `Send`, and would also
 //! stall the core supervisor for the duration of a network round-trip.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -46,7 +46,7 @@ pub const ORPHAN_CORE: &str = "ORPHAN_CORE";
 pub struct Snapshot {
     pub settings: Settings,
     pub nodes: Arc<Vec<ServerNode>>,
-    pub countries: Arc<HashMap<String, geoip::Country>>,
+    pub countries: Arc<geoip::CountryMap>,
     pub subscriptions: Vec<Subscription>,
     pub split: SplitConfig,
     pub status: Status,
@@ -166,8 +166,8 @@ fn effective_nodes(state: &AppState, ids: &[String]) -> Arc<Vec<ServerNode>> {
     if !overrides.is_empty() {
         for i in 0..nodes.len() {
             let node = &nodes[i];
-            if overrides.get(&node.id) == Some(&node.encryption) {
-                Arc::make_mut(&mut nodes)[i].encryption = "none".into();
+            if overrides.get(&node.id).map(String::as_str) == Some(node.encryption()) {
+                Arc::make_mut(&mut nodes)[i].set_encryption("none");
             }
         }
     }
@@ -398,7 +398,6 @@ fn build_and_write(
     xray_ports: &HashMap<String, u16>,
     rule_sets: &HashSet<String>,
 ) -> Result<()> {
-    let nodes = nodes_for_core(state, &[])?;
     let settings = state.settings.read().clone();
     let split = state.split.read().clone();
     let active_id = state.resolve_active_id();
@@ -409,6 +408,18 @@ fn build_and_write(
     let warp_chain = warp_chain_node(state);
 
     let aura_native = core_runs_aura(state);
+    // В ручном режиме Aura стартует с одним активным узлом вместо тысяч из
+    // FREE-списка: остальные подгружаются в селектор на лету при переключении
+    // и пробируются временным обработчиком без удержания в памяти.
+    let only_active = aura_native
+        && settings.balancer == Balancer::Manual
+        && warp_chain.is_none()
+        && !active_id.is_empty();
+    let nodes = if only_active {
+        nodes_for_core(state, std::slice::from_ref(&active_id))?
+    } else {
+        nodes_for_core(state, &[])?
+    };
     let input = BuildInput {
         nodes: &nodes,
         active_id: &active_id,
@@ -738,7 +749,7 @@ fn spawn_engine_probe(app: AppHandle, session: u64) {
             }
 
             if node.can_fall_back_to_singbox() {
-                demoted.push((id.clone(), node.encryption.clone(), node.name.clone()));
+                demoted.push((id.clone(), node.encryption().to_string(), node.name.clone()));
             } else {
                 let why = if node.protocol == Protocol::Masque { "MASQUE" } else { "XHTTP" };
                 let _ = app.emit(Event::Log(LogLine {
@@ -827,6 +838,9 @@ fn shutdown(app: &AppHandle, message: &str) {
     }
     let _ = app.emit(Event::Traffic(Traffic::default()));
     emit_status(app);
+    // После остановки встроенного Aura и сброса рабочих таблиц возвращаем
+    // освобождённые страницы системе.
+    crate::sys::procs::trim_memory();
 }
 
 // --------------------------------------------------------------- balancer
@@ -1226,7 +1240,7 @@ pub async fn connect(app: AppHandle) -> Result<()> {
     connect_inner(app).await
 }
 
-/// Aura — ядро по умолчанию, но пока не всё умеет: WireGuard и WARP, TUIC,
+/// Aura — ядро по умолчанию, но пока не всё умеет: WireGuard и WARP,
 /// мультиплекс. Если выбранный узел или слой WARP ему
 /// не по силам, это подключение идёт на sing-box; настройка не меняется.
 /// Решает сам движок: его проверка называет узлы, ставшие заглушками.
@@ -1656,8 +1670,19 @@ pub async fn save_settings(app: AppHandle, settings: Settings) -> Result<()> {
         return restart_if_running(&app).await;
     }
     // Стратегия балансировщика живёт в приложении: переставляется на ходу,
-    // ядро не перезапускается.
+    // ядро не перезапускается — кроме случая, когда Aura запускалась в ручном
+    // режиме с одним активным узлом и для балансировщика нужны остальные кандидаты.
     if balancer_changed {
+        let need_reload = {
+            let state = app.state();
+            state.status.read().state == ConnState::Connected
+                && core_runs_aura(state)
+                && state.settings.read().balancer != Balancer::Manual
+                && state.tags.read().len() < state.nodes.read().len()
+        };
+        if need_reload {
+            return restart_if_running(&app).await;
+        }
         apply_balancer_settings(&app);
     }
     Ok(())
@@ -1758,20 +1783,58 @@ pub async fn set_active_server(app: AppHandle, id: String) -> Result<bool> {
         };
         *state.active_id.write() = id.clone();
         state.save_ui()?;
-        // Сторож переезжает на новый узел; без ядра тегов нет и сторожить нечего.
         let connected = state.status.read().state == ConnState::Connected;
+        let aura = core_runs_aura(state);
+        let mut tag = state.tags.read().get(&id).cloned();
+        let api = state.clash.read().clone();
+        let mut aura_needs_fallback = false;
+        // В ручном режиме Aura загружает на старте только один узел: при
+        // переключении на другой регистрируем его в работающем движке на лету.
+        // Если протокол Aura не умеет (WireGuard/AmneziaWG/mux), перезапускаем
+        // подключение — оно автоматически уйдёт на sing-box.
+        if connected && aura && tag.is_none() {
+            if selected.is_endpoint() {
+                aura_needs_fallback = true;
+            } else {
+                let mut node = selected.clone();
+                if state
+                    .engine_overrides
+                    .read()
+                    .get(&node.id)
+                    .map(String::as_str)
+                    == Some(node.encryption())
+                {
+                    node.set_encryption("none");
+                }
+                let dyn_tag = config::dynamic_tag(&node);
+                let json = node.to_outbound_for(&dyn_tag, config::TAG_DNS_DIRECT, true);
+                match serde_json::to_vec(&json)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| aura_engine::upsert_outbound_json(&raw, Some(TAG_PROXY)))
+                {
+                    Ok(()) => {
+                        state.tags.write().insert(id.clone(), dyn_tag.clone());
+                        tag = Some(dyn_tag);
+                    }
+                    Err(_) => {
+                        aura_needs_fallback = true;
+                    }
+                }
+            }
+        }
+        // Сторож переезжает на новый узел; без ядра тегов нет и сторожить нечего.
         if connected {
             install_brain(state);
         }
-        let tag = state.tags.read().get(&id).cloned();
-        let api = state.clash.read().clone();
         // На sing-box в ручном режиме Xray поднимается лениво: если выбранный
         // узел требует Xray, но слушателя для него ещё нет (или узел выпал из
         // конфига), переподключаемся, чтобы поднять его по требованию.
         let need_reconnect = connected
-            && !core_runs_aura(state)
-            && (tag.is_none()
-                || (selected.needs_xray() && !state.xray_ports.read().contains_key(&id)));
+            && (aura_needs_fallback
+                || (!aura
+                    && (tag.is_none()
+                        || (selected.needs_xray()
+                            && !state.xray_ports.read().contains_key(&id)))));
         (api, tag, old_tag, turned_off, need_reconnect)
     };
 
@@ -1994,7 +2057,7 @@ async fn ensure_warp_account(app: &AppHandle) -> Result<WarpAccount> {
 /// A WARP node still waiting for the account behind it — what a `warp://` link
 /// parses into, since such a link carries no keys of its own.
 fn needs_warp_account(node: &ServerNode) -> bool {
-    node.protocol == Protocol::Wireguard && node.private_key.is_empty()
+    node.protocol == Protocol::Wireguard && node.private_key().is_empty()
 }
 
 /// Copy an account's credentials onto a WARP node.
@@ -2004,11 +2067,11 @@ fn needs_warp_account(node: &ServerNode) -> bool {
 /// which of Cloudflare's ports survives a given network is a local question.
 fn apply_warp_account(node: &mut ServerNode, account: &WarpAccount) {
     let refreshed = account.to_node(node.id.clone(), node.name.clone());
-    node.private_key = refreshed.private_key;
-    node.peer_public_key = refreshed.peer_public_key;
-    node.local_v4 = refreshed.local_v4;
-    node.local_v6 = refreshed.local_v6;
-    node.reserved = refreshed.reserved;
+    node.set_private_key(refreshed.private_key());
+    node.set_peer_public_key(refreshed.peer_public_key());
+    node.set_local_v4(refreshed.local_v4());
+    node.set_local_v6(refreshed.local_v6());
+    node.set_reserved(refreshed.reserved().to_vec());
     if node.address.is_empty() {
         node.address = refreshed.address;
         node.port = refreshed.port;
@@ -2104,18 +2167,24 @@ fn merge_subscription_nodes(
     incoming: Vec<ServerNode>,
     sub_id: &str,
 ) -> Vec<ServerNode> {
-    // `Option` per slot rather than a map keyed by fingerprint: that is what
-    // keeps a repeated address from collapsing into one node, and lets each
-    // incoming node be claimed exactly once.
+    let sub_arc = crate::model::intern_sub_id(sub_id);
+    // Index incoming nodes by fingerprint into FIFO queues so each repeated
+    // address is claimed once in O(1) instead of an O(N^2) linear scan.
     let mut incoming: Vec<Option<ServerNode>> = incoming
         .into_iter()
         .map(|mut node| {
-            node.subscription_id = Some(sub_id.to_string());
+            node.subscription_id = Some(sub_arc.clone());
             Some(node)
         })
         .collect();
+    let mut by_key: HashMap<String, VecDeque<usize>> = HashMap::with_capacity(incoming.len());
+    for (idx, slot) in incoming.iter().enumerate() {
+        if let Some(node) = slot {
+            by_key.entry(node.fingerprint_key()).or_default().push_back(idx);
+        }
+    }
 
-    let mut merged: Vec<ServerNode> = Vec::with_capacity(existing.len());
+    let mut merged: Vec<ServerNode> = Vec::with_capacity(existing.len().max(incoming.len()));
     for node in existing {
         // Manual servers and other subscriptions are not this refresh's
         // business; they keep their places untouched.
@@ -2124,20 +2193,29 @@ fn merge_subscription_nodes(
             continue;
         }
         let key = node.fingerprint_key();
-        let slot = incoming
-            .iter_mut()
-            .find(|candidate| candidate.as_ref().is_some_and(|n| n.fingerprint_key() == key));
-
-        if let Some(slot) = slot {
-            let mut fresh = slot.take().expect("совпадение ищется только среди занятых мест");
-            fresh.id = node.id;
-            merged.push(fresh);
+        if let Some(idx) = by_key.get_mut(&key).and_then(VecDeque::pop_front) {
+            if let Some(mut fresh) = incoming[idx].take() {
+                fresh.id = node.id;
+                merged.push(fresh);
+            }
         }
     }
-
+    drop(by_key);
 
     merged.extend(incoming.into_iter().flatten());
+    merged.shrink_to_fit();
     merged
+}
+
+/// Remove latency entries whose node no longer exists and release slack capacity.
+fn prune_latency(state: &AppState) {
+    let valid: HashSet<String> = state.nodes.read().iter().map(|n| n.id.clone()).collect();
+    let mut latency = state.latency.write();
+    let before = latency.len();
+    latency.retain(|id, _| valid.contains(id));
+    if latency.len() < before {
+        latency.shrink_to_fit();
+    }
 }
 
 fn move_sub_order(subs: &mut Vec<Subscription>, id: &str, to: i32) -> Option<Vec<String>> {
@@ -2251,15 +2329,36 @@ pub async fn reorder_node(app: AppHandle, id: String, to: i32) -> Result<()> {
 }
 
 pub async fn delete_server(app: AppHandle, id: String) -> Result<()> {
-    {
+    let (pruned_countries, need_restart) = {
         let state = app.state();
-        state.edit_nodes().retain(|n| n.id != id);
+        {
+            let mut guard = state.nodes.write();
+            let mut kept: Vec<ServerNode> = guard
+                .iter()
+                .filter(|n| n.id != id)
+                .cloned()
+                .collect();
+            kept.shrink_to_fit();
+            *guard = Arc::new(kept);
+        }
         state.latency.write().remove(&id);
+        let pruned = geoip::prune_to_nodes(state);
         state.save_nodes()?;
         state.save_ui()?;
-    }
+        let restart = !core_runs_aura(state)
+            || state.settings.read().balancer != Balancer::Manual
+            || state.tags.read().contains_key(&id);
+        (pruned, restart)
+    };
     emit_nodes(&app);
-    restart_if_running(&app).await
+    if let Some(countries) = pruned_countries {
+        app.emit(Event::Countries(countries));
+    }
+    if need_restart {
+        restart_if_running(&app).await
+    } else {
+        Ok(())
+    }
 }
 
 pub async fn update_server(app: AppHandle, node: ServerNode) -> Result<()> {
@@ -2331,15 +2430,23 @@ type Fetched = (String, Option<link::UserInfo>, u32, Option<String>);
 
 
 async fn fetch_once(url: &str, trust_any_cert: bool) -> Result<Fetched> {
-    let client = crate::net::http_builder()
+    let client = if trust_any_cert {
+        crate::net::http_builder()
+            .timeout(Duration::from_secs(30))
+            .no_proxy()
+            .danger_accept_invalid_certs(true)
+            .user_agent("Aurora-VPN/0.1 (sing-box)")
+            .build()?
+    } else {
+        crate::net::direct_client()
+    };
+
+    let response = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, "Aurora-VPN/0.1 (sing-box)")
         .timeout(Duration::from_secs(30))
-
-        .no_proxy()
-        .danger_accept_invalid_certs(trust_any_cert)
-        .user_agent("Aurora-VPN/0.1 (sing-box)")
-        .build()?;
-
-    let response = client.get(url).send().await?;
+        .send()
+        .await?;
 
     let status = response.status();
     if !status.is_success() {
@@ -2486,12 +2593,19 @@ pub async fn refresh_subscription(app: AppHandle, id: String) -> Result<ImportRe
 
     let fetched = report.nodes.len();
 
-    {
+    let pruned_countries = {
         let state = app.state();
-        let mut nodes = state.edit_nodes();
-        *nodes = merge_subscription_nodes(std::mem::take(&mut *nodes), report.nodes, &id);
-        nodes.shrink_to_fit();
-        drop(nodes);
+        {
+            let mut guard = state.nodes.write();
+            let existing = match Arc::try_unwrap(std::mem::replace(&mut *guard, Arc::new(Vec::new()))) {
+                Ok(vec) => vec,
+                Err(shared) => (*shared).clone(),
+            };
+            let merged = merge_subscription_nodes(existing, report.nodes, &id);
+            *guard = Arc::new(merged);
+        }
+        prune_latency(state);
+        let pruned = geoip::prune_to_nodes(state);
 
         let mut subs = state.subs.write();
         if let Some(sub) = subs.iter_mut().find(|s| s.id == id) {
@@ -2526,10 +2640,17 @@ pub async fn refresh_subscription(app: AppHandle, id: String) -> Result<ImportRe
 
         state.save_nodes()?;
         state.save_subs()?;
-    }
+        pruned
+    };
 
     emit_nodes(&app);
     emit_subs(&app);
+    if let Some(countries) = pruned_countries {
+        app.emit(Event::Countries(countries));
+    }
+    if fetched >= 100 {
+        app.with_ui(|_| crate::sys::procs::trim_memory());
+    }
     Ok(ImportReport {
         added: fetched,
         skipped,
@@ -2674,18 +2795,61 @@ pub async fn refresh_stale_subscriptions(app: &AppHandle) {
 }
 
 pub async fn delete_subscription(app: AppHandle, id: String) -> Result<()> {
-    {
+    let (pruned_countries, need_restart) = {
         let state = app.state();
         state.subs.write().retain(|s| s.id != id);
-        state
-            .edit_nodes()
-            .retain(|n| n.subscription_id.as_deref() != Some(id.as_str()));
+        // Build the retained slice directly instead of `Arc::make_mut` cloning
+        // 5 000 nodes just to drop 4 990 of them and leave an unshrunk buffer.
+        {
+            let mut guard = state.nodes.write();
+            let kept_count = guard
+                .iter()
+                .filter(|n| n.subscription_id.as_deref() != Some(id.as_str()))
+                .count();
+            let mut kept = Vec::with_capacity(kept_count);
+            kept.extend(
+                guard
+                    .iter()
+                    .filter(|n| n.subscription_id.as_deref() != Some(id.as_str()))
+                    .cloned(),
+            );
+            *guard = Arc::new(kept);
+        }
+        prune_latency(state);
+        let pruned = geoip::prune_to_nodes(state);
         state.save_subs()?;
         state.save_nodes()?;
-    }
+        // Если Aura работает в ручном режиме и активный/текущий узел не был
+        // удалён вместе с подпиской, рвать живой туннель незачем.
+        let active_removed = {
+            let status = state.status.read();
+            let nodes = state.nodes.read();
+            let current = if !status.routed_id.is_empty() {
+                status.routed_id.as_str()
+            } else {
+                status.active_id.as_str()
+            };
+            !current.is_empty() && !nodes.iter().any(|n| n.id == current)
+        };
+        let restart = !core_runs_aura(state)
+            || state.settings.read().balancer != Balancer::Manual
+            || active_removed;
+        (pruned, restart)
+    };
     emit_nodes(&app);
     emit_subs(&app);
-    restart_if_running(&app).await
+    if let Some(countries) = pruned_countries {
+        app.emit(Event::Countries(countries));
+    }
+    let res = if need_restart {
+        restart_if_running(&app).await
+    } else {
+        Ok(())
+    };
+    // Wait a tick for the UI thread to swap its old `Arc<Vec<ServerNode>>`
+    // and drop the deleted nodes before compacting the process heap.
+    app.with_ui(|_| crate::sys::procs::trim_memory());
+    res
 }
 
 // ---------------------------------------------------------------- latency
@@ -2920,18 +3084,20 @@ fn spawn_publisher(
 }
 
 pub async fn test_latency(app: AppHandle, ids: Vec<String>) -> Result<HashMap<String, Option<u32>>> {
-    let (targets, api, tags, url) = {
+    let (nodes_arc, targets, api, tags, url, aura_live) = {
         let state = app.state();
-        let nodes = state.nodes.read();
-        let wanted: Vec<(String, String, u16)> = nodes
+        let nodes_arc = state.nodes.read().clone();
+        let wanted: Vec<(usize, String, String, u16)> = nodes_arc
             .iter()
-            .filter(|n| ids.is_empty() || ids.contains(&n.id))
-            .map(|n| (n.id.clone(), n.address.clone(), n.port))
+            .enumerate()
+            .filter(|(_, n)| ids.is_empty() || ids.contains(&n.id))
+            .map(|(idx, n)| (idx, n.id.clone(), n.address.clone(), n.port))
             .collect();
         let api = state.clash.read().clone();
         let tags = state.tags.read().clone();
         let url = state.settings.read().latency_url.clone();
-        (wanted, api, tags, url)
+        let aura_live = api.is_some() && core_runs_aura(state);
+        (nodes_arc, wanted, api, tags, url, aura_live)
     };
 
     // Один узел без туннеля меряется тем же замерным ядром, что и весь список,
@@ -2942,7 +3108,7 @@ pub async fn test_latency(app: AppHandle, ids: Vec<String>) -> Result<HashMap<St
 
     // Строки помечаются «меряется» до начала обхода: дальше значения
     // подъезжают по одному, и видно, что работа идёт.
-    let pending: HashSet<String> = targets.iter().map(|(id, _, _)| id.clone()).collect();
+    let pending: HashSet<String> = targets.iter().map(|(_, id, _, _)| id.clone()).collect();
     let _ = app.emit(Event::Measuring(pending));
     let (tx, publisher) = spawn_publisher(app.clone());
 
@@ -2961,14 +3127,32 @@ pub async fn test_latency(app: AppHandle, ids: Vec<String>) -> Result<HashMap<St
     let mut results = probed.unwrap_or_default();
     let jobs = targets
         .into_iter()
-        .filter(|(id, _, _)| !results.contains_key(id))
-        .map(|(id, host, port)| {
+        .filter(|(_, id, _, _)| !results.contains_key(id))
+        .map(|(idx, id, host, port)| {
             let api = api.clone();
             let tag = tags.get(&id).cloned();
             let url = url.clone();
+            let nodes_arc = nodes_arc.clone();
             async move {
                 let value = match (api, tag) {
                     (Some(api), Some(tag)) => api.delay(&tag, &url, 5000).await.unwrap_or(None),
+                    // Aura в ручном режиме не держит в памяти все 5 000 узлов:
+                    // пробируем нужный узел временным обработчиком и сразу
+                    // освобождаем его.
+                    (Some(_), None) if aura_live => {
+                        let node = &nodes_arc[idx];
+                        if node.is_endpoint() {
+                            None
+                        } else {
+                            let json = node.to_outbound_for("probe", config::TAG_DNS_DIRECT, true);
+                            match serde_json::to_vec(&json) {
+                                Ok(raw) => aura_engine::probe_outbound_json(&raw, &url, 5000)
+                                    .await
+                                    .ok(),
+                                Err(_) => None,
+                            }
+                        }
+                    }
                     // При поднятом туннеле локальное TCP-рукопожатие покажет
                     // задержку до адаптера, если узла в конфиге пока нет.
                     (Some(_), None) => None,
@@ -3543,7 +3727,7 @@ mod tests {
             address: address.into(),
             port: 443,
             uuid: "b831381d-6324-4d53-ad4f-8cda48b30811".into(),
-            subscription_id: sub.map(str::to_string),
+            subscription_id: sub.map(crate::model::intern_sub_id),
             ..Default::default()
         }
     }
@@ -3722,5 +3906,117 @@ mod tests {
         ];
         reflow_nodes_by_subs(&mut nodes, &["s1".to_string()]);
         assert_eq!(names(&nodes), vec!["A", "Осиротевший"]);
+    }
+
+    #[test]
+    fn free_pool_5009_nodes_footprint_merge_and_cleanup() {
+        use std::collections::HashSet;
+        use std::fmt::Write as _;
+        use std::sync::Arc;
+        use std::time::Instant;
+        use crate::core::geoip;
+        use crate::link;
+
+        // 19 пользовательских серверов + 4 990 FREE VLESS Reality (как на замерах).
+        let mut body = String::with_capacity(5009 * 220);
+        for i in 0..4990usize {
+            let _ = writeln!(
+                body,
+                "vless://b831381d-6324-4d53-ad4f-{i:012}@198.51.{}.{}:443\
+                 ?type=tcp&encryption=none&security=reality&pbk=jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0\
+                 &fp=chrome&sni=www.microsoft.com&sid={:08x}&spx=%2F&flow=xtls-rprx-vision#DE-Free-{i}",
+                (i / 250) + 1,
+                (i % 250) + 1,
+                i
+            );
+        }
+
+        let base_mem = crate::sys::procs::memory(None)
+            .and_then(|m| m.private)
+            .unwrap_or(0);
+
+        let own: Vec<ServerNode> = (0..19)
+            .map(|i| sub_node(&format!("Own-{i}"), &format!("own-{i}"), &format!("10.0.0.{i}"), None))
+            .collect();
+        let started = Instant::now();
+        let report = link::parse_subscription(&body);
+        assert_eq!(report.nodes.len(), 4990);
+        assert!(report.errors.is_empty());
+        drop(body);
+
+        let merged = merge_subscription_nodes(own, report.nodes, "free");
+        assert_eq!(merged.len(), 5009);
+        // Повторный refresh (5 009 vs 4 990) должен быть O(N) и укладываться в доли секунды.
+        let second_incoming = merged[19..].to_vec();
+        let merged = merge_subscription_nodes(merged, second_incoming, "free");
+        let elapsed_ms = started.elapsed().as_millis();
+        assert_eq!(merged.len(), 5009);
+        assert!(elapsed_ms < 5_000, "5009-node parse+merge took {elapsed_ms}ms");
+
+        // Интернирование стран на 5 009 адресах.
+        let mut countries = geoip::CountryMap::with_capacity(merged.len());
+        let templates = [
+            ("DE", "Германия", "Germany"),
+            ("NL", "Нидерланды", "Netherlands"),
+            ("FI", "Финляндия", "Finland"),
+            ("US", "США", "United States"),
+        ];
+        for (i, n) in merged.iter().enumerate() {
+            let (code, ru, en) = templates[i % templates.len()];
+            countries.insert(
+                n.address.clone(),
+                geoip::intern_country(geoip::Country {
+                    code: code.into(),
+                    ru: ru.into(),
+                    en: en.into(),
+                }),
+            );
+        }
+        assert!(Arc::ptr_eq(&countries[&merged[0].address], &countries[&merged[4].address]));
+
+        // Проверяем компактную запись/чтение Store для 5 009 узлов.
+        let dir = std::env::temp_dir().join(format!("aurora-mem-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::store::Store::new(dir.clone()).unwrap();
+        store.save_compact("servers", &merged).unwrap();
+        let json_bytes = std::fs::metadata(dir.join("servers.json")).unwrap().len();
+        let reloaded: Vec<ServerNode> = store.load("servers");
+        assert_eq!(reloaded.len(), 5009);
+        assert!(reloaded[19].extra.is_none());
+        drop(reloaded);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let with_free_mem = crate::sys::procs::memory(None)
+            .and_then(|m| m.private)
+            .unwrap_or(0);
+
+        // Удаление FREE и очистка кэшей + возврат памяти ОС.
+        let mut kept: Vec<ServerNode> = merged
+            .into_iter()
+            .filter(|n| n.subscription_id.as_deref() != Some("free"))
+            .collect();
+        kept.shrink_to_fit();
+        assert_eq!(kept.len(), 19);
+        let valid_addrs: HashSet<&str> = kept.iter().map(|n| n.address.as_str()).collect();
+        countries.retain(|addr, _| valid_addrs.contains(addr.as_str()));
+        countries.shrink_to_fit();
+        assert_eq!(countries.len(), 19);
+        crate::sys::procs::trim_memory();
+
+        let after_del_mem = crate::sys::procs::memory(None)
+            .and_then(|m| m.private)
+            .unwrap_or(0);
+
+        eprintln!(
+            "BENCH size_of::<ServerNode>={} B | servers.json={} KB | parse+2xmerge={} ms | \
+             private_ws: base={:.2} MB, with_5009={:.2} MB (+{:.2} MB), after_delete_trim={:.2} MB",
+            std::mem::size_of::<ServerNode>(),
+            json_bytes / 1024,
+            elapsed_ms,
+            base_mem as f64 / (1024.0 * 1024.0),
+            with_free_mem as f64 / (1024.0 * 1024.0),
+            with_free_mem.saturating_sub(base_mem) as f64 / (1024.0 * 1024.0),
+            after_del_mem as f64 / (1024.0 * 1024.0),
+        );
     }
 }

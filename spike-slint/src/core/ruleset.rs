@@ -108,15 +108,19 @@ pub async fn ensure_via(specs: &[Spec], dir: &Path, proxy: Option<&str>) -> Outc
 
     // Without an explicit proxy the tunnel is not up yet, and a half-configured
     // system proxy would deadlock this fetch.
-    let builder = crate::net::http_builder()
-        .timeout(DOWNLOAD_TIMEOUT)
-        .no_proxy()
-        .user_agent("Aurora-VPN/0.1");
-    let builder = match proxy.map(reqwest::Proxy::all) {
-        Some(Ok(proxy)) => builder.proxy(proxy),
-        _ => builder,
+    let client = match proxy {
+        None => Some(crate::net::direct_client()),
+        Some(url) => match reqwest::Proxy::all(url) {
+            Ok(proxy) => crate::net::http_builder()
+                .timeout(DOWNLOAD_TIMEOUT)
+                .no_proxy()
+                .proxy(proxy)
+                .user_agent("Aurora-VPN/0.1")
+                .build()
+                .ok(),
+            Err(_) => Some(crate::net::direct_client()),
+        },
     };
-    let client = builder.build().ok();
 
     // Всего до пяти наборов. При первой установке таймауты источников
     // не должны складываться по числу включённых фильтров.
@@ -184,6 +188,8 @@ fn mirror(url: &str) -> Option<String> {
 async fn download(client: &reqwest::Client, url: &str, path: &Path) -> Result<(), String> {
     let response = client
         .get(url)
+        .header(reqwest::header::USER_AGENT, "Aurora-VPN/0.1")
+        .timeout(DOWNLOAD_TIMEOUT)
         .send()
         .await
         .map_err(|e| e.to_string())?

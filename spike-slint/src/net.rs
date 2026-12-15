@@ -5,12 +5,39 @@
 //! Tauri runtime provides — so the client carries its own webpki root store
 //! over the `ring` provider instead.
 
-/// A ready client with default settings. Callers needing timeouts or headers
-/// start from [`http_builder`].
+use std::sync::OnceLock;
+use std::time::Duration;
+
+/// Shared default HTTP client (reuses one TLS/root-store context and pool).
 pub fn http_client() -> reqwest::Client {
-    http_builder()
-        .build()
-        .expect("HTTP-клиент не собрался — это ошибка сборки, а не окружения")
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            http_builder()
+                .pool_max_idle_per_host(4)
+                .pool_idle_timeout(Duration::from_secs(30))
+                .build()
+                .expect("HTTP-клиент не собрался — это ошибка сборки, а не окружения")
+        })
+        .clone()
+}
+
+/// Shared direct (no-proxy) HTTP client for subscriptions, FREE lists, GeoIP,
+/// rule-sets and loopback Clash API. Callers pass per-request `.timeout(...)`
+/// and headers instead of building a fresh TLS stack every time.
+pub fn direct_client() -> reqwest::Client {
+    static DIRECT: OnceLock<reqwest::Client> = OnceLock::new();
+    DIRECT
+        .get_or_init(|| {
+            http_builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(8))
+                .pool_max_idle_per_host(4)
+                .pool_idle_timeout(Duration::from_secs(30))
+                .build()
+                .expect("прямой HTTP-клиент не собрался — это ошибка сборки")
+        })
+        .clone()
 }
 
 // Движок тянет rustls с ring, reqwest — с aws-lc-rs. С двумя провайдерами rustls не

@@ -214,9 +214,9 @@ async fn route(req: &Request, ctx: &Arc<Context>) -> (u16, Value) {
         ("GET", ["proxies"]) => {
             let proxies: serde_json::Map<String, Value> = ctx
                 .outbounds
-                .order
-                .iter()
-                .filter_map(|tag| proxy_json(ctx, tag).map(|v| (tag.clone(), v)))
+                .order()
+                .into_iter()
+                .filter_map(|tag| proxy_json(ctx, &tag).map(|v| (tag, v)))
                 .collect();
             (200, json!({ "proxies": proxies }))
         }

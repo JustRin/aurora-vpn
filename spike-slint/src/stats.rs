@@ -772,6 +772,13 @@ impl Inner {
             self.append_bucket_to_disk(&bucket);
         }
         self.session_buckets.push(Arc::new(bucket));
+        // Ограничиваем число 10-секундных срезов в RAM на многочасовых сессиях:
+        // при retention_days > 0 более старые уже лежат на диске.
+        let cap = if self.retention_days > 0 { 1080 } else { 2160 };
+        if self.session_buckets.len() > cap {
+            let excess = self.session_buckets.len() - cap;
+            self.session_buckets.drain(..excess);
+        }
     }
 
     fn append_bucket_to_disk(&mut self, bucket: &SampleBucket) {
@@ -812,6 +819,17 @@ impl Inner {
                     let _ = w.flush();
                 }
             }
+            // Сессия и все её 10-секундные срезы уже записаны на диск;
+            // `query()` при закрытой сессии прочитает последнюю с диска.
+            self.live_1s.clear();
+            self.live_1s.shrink_to_fit();
+            self.session_buckets.clear();
+            self.session_buckets.shrink_to_fit();
+            self.app_strings.clear();
+            self.app_strings.shrink_to_fit();
+            self.pending_apps.clear();
+            self.pending_apps.shrink_to_fit();
+            self.prev = PrevTelemetry::default();
         }
     }
 

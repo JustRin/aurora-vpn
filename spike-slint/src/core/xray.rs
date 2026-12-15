@@ -64,13 +64,13 @@ fn stream_settings(node: &ServerNode) -> Value {
             let mut tls = Map::new();
             tls.insert("serverName".into(), json!(sni));
             if !node.fingerprint.is_empty() {
-                tls.insert("fingerprint".into(), json!(node.fingerprint));
+                tls.insert("fingerprint".into(), json!(node.fingerprint.as_ref()));
             }
             // `allow_insecure` stays sing-box's: Xray 26.10 removed the option
             // with no way to skip the check, and refuses the whole document —
             // every other server included — over a node that still asks for it.
-            if !node.alpn.is_empty() {
-                tls.insert("alpn".into(), json!(node.alpn));
+            if !node.alpn().is_empty() {
+                tls.insert("alpn".into(), json!(node.alpn()));
             }
             stream.insert("tlsSettings".into(), Value::Object(tls));
         }
@@ -82,12 +82,12 @@ fn stream_settings(node: &ServerNode) -> Value {
                 json!(if node.fingerprint.is_empty() {
                     "chrome"
                 } else {
-                    &node.fingerprint
+                    node.fingerprint.as_ref()
                 }),
             );
             reality.insert("publicKey".into(), json!(node.public_key));
             reality.insert("shortId".into(), json!(node.short_id));
-            reality.insert("spiderX".into(), json!(node.spider_x));
+            reality.insert("spiderX".into(), json!(node.spider_x()));
             stream.insert("realitySettings".into(), Value::Object(reality));
         }
         Security::None => {}
@@ -105,10 +105,10 @@ fn stream_settings(node: &ServerNode) -> Value {
             stream.insert("wsSettings".into(), Value::Object(ws));
         }
         Network::Grpc => {
-            let name = if node.service_name.is_empty() {
+            let name = if node.service_name().is_empty() {
                 node.path.trim_start_matches('/').to_string()
             } else {
-                node.service_name.clone()
+                node.service_name().to_string()
             };
             stream.insert("grpcSettings".into(), json!({ "serviceName": name }));
         }
@@ -159,11 +159,11 @@ fn masque_outbound(node: &ServerNode, tag: &str) -> Value {
         node.address.clone()
     };
     tls.insert("serverName".into(), json!(sni));
-    if !node.alpn.is_empty() {
-        tls.insert("alpn".into(), json!(node.alpn));
+    if !node.alpn().is_empty() {
+        tls.insert("alpn".into(), json!(node.alpn()));
     }
     if !node.fingerprint.is_empty() {
-        tls.insert("fingerprint".into(), json!(node.fingerprint));
+        tls.insert("fingerprint".into(), json!(node.fingerprint.as_ref()));
     }
     // No `allowInsecure`: Xray 26.10 removed it and refuses the whole document
     // over it — MASQUE exists only in those versions, so it is never valid here.
@@ -172,10 +172,10 @@ fn masque_outbound(node: &ServerNode, tag: &str) -> Value {
     // TLS name as the request's authority.
     let mut masque = Map::new();
     for (key, value) in [
-        ("path", &node.path),
-        ("host", &node.host),
-        ("user", &node.username),
-        ("pass", &node.password),
+        ("path", node.path.as_str()),
+        ("host", node.host.as_str()),
+        ("user", node.username()),
+        ("pass", node.password.as_str()),
     ] {
         if !value.is_empty() {
             masque.insert(key.into(), json!(value));
@@ -206,14 +206,14 @@ fn outbound(node: &ServerNode, tag: &str) -> Result<Value> {
             // Xray insists on the field being present; `none` is the classic value.
             user.insert(
                 "encryption".into(),
-                json!(if node.encryption.is_empty() {
+                json!(if node.encryption().is_empty() {
                     "none"
                 } else {
-                    &node.encryption
+                    node.encryption()
                 }),
             );
             if !node.flow.is_empty() && node.security != Security::None {
-                user.insert("flow".into(), json!(node.flow));
+                user.insert("flow".into(), json!(node.flow.as_ref()));
             }
             settings.insert(
                 "vnext".into(),
@@ -232,11 +232,11 @@ fn outbound(node: &ServerNode, tag: &str) -> Result<Value> {
                     "port": node.port,
                     "users": [{
                         "id": node.uuid,
-                        "alterId": node.alter_id,
-                        "security": if node.vmess_security.is_empty() {
+                        "alterId": node.alter_id(),
+                        "security": if node.vmess_security().is_empty() {
                             "auto"
                         } else {
-                            &node.vmess_security
+                            node.vmess_security()
                         }
                     }]
                 }]),
@@ -336,7 +336,7 @@ mod tests {
     use super::*;
 
     fn encrypted_node(id: &str) -> ServerNode {
-        ServerNode {
+        let mut node = ServerNode {
             id: id.into(),
             name: format!("node {id}"),
             protocol: Protocol::Vless,
@@ -346,22 +346,23 @@ mod tests {
             security: Security::Reality,
             public_key: "PBK".into(),
             short_id: "79a1".into(),
-            spider_x: "/spider".into(),
             fingerprint: "chrome".into(),
             sni: "www.icloud.com".into(),
             flow: "xtls-rprx-vision".into(),
-            encryption: "mlkem768x25519plus.native.0rtt.KEY".into(),
             ..Default::default()
-        }
+        };
+        node.set_spider_x("/spider");
+        node.set_encryption("mlkem768x25519plus.native.0rtt.KEY");
+        node
     }
 
     #[test]
     fn plain_nodes_do_not_start_the_second_engine() {
-        let plain = ServerNode {
+        let mut plain = ServerNode {
             protocol: Protocol::Vless,
-            encryption: "none".into(),
             ..Default::default()
         };
+        plain.set_encryption("none");
         assert!(!plain.needs_xray());
         assert!(build(&[plain], 24150, "warning").unwrap().is_none());
     }
@@ -446,7 +447,7 @@ mod tests {
     }
 
     fn masque_node(id: &str) -> ServerNode {
-        ServerNode {
+        let mut node = ServerNode {
             id: id.into(),
             name: "nl-masque".into(),
             protocol: Protocol::Masque,
@@ -454,12 +455,13 @@ mod tests {
             port: 8443,
             security: Security::Tls,
             sni: "masque.example.test".into(),
-            alpn: vec!["h3".into()],
             path: "/.well-known/masque/ip/*/*/".into(),
-            username: "ivy@example.test".into(),
             password: "pw-ivy".into(),
             ..Default::default()
-        }
+        };
+        node.set_alpn(vec!["h3".into()]);
+        node.set_username("ivy@example.test");
+        node
     }
 
     #[test]
@@ -489,13 +491,13 @@ mod tests {
     fn masque_leaves_unset_values_to_xray() {
         // Пустой путь — значит путь RFC 9484 по умолчанию, пустой host —
         // значит имя TLS; явная пустая строка сломала бы оба.
-        let node = ServerNode {
+        let mut node = ServerNode {
             sni: String::new(),
             path: String::new(),
-            alpn: Vec::new(),
             allow_insecure: true,
             ..masque_node("m")
         };
+        node.set_alpn(Vec::new());
         let built = build(&[node], 24150, "warning").unwrap().unwrap();
         let stream = &built.json["outbounds"][0]["streamSettings"];
         assert_eq!(stream["tlsSettings"]["serverName"], json!("203.0.113.9"));

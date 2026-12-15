@@ -3,7 +3,7 @@
 //! Writes go through a temporary file and a rename so a crash mid-save can never
 //! leave a truncated server list behind.
 
-use std::io::{BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
@@ -19,6 +19,15 @@ pub struct Store {
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let mut writer = BufWriter::new(std::fs::File::create(path)?);
     serde_json::to_writer_pretty(&mut writer, value)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Компактная потоковая запись JSON без форматирования — для больших
+/// машинных кэшей (`servers.json`, `countries.json`), которые человек не правит.
+pub fn write_json_compact(path: &Path, value: &impl Serialize) -> Result<()> {
+    let mut writer = BufWriter::new(std::fs::File::create(path)?);
+    serde_json::to_writer(&mut writer, value)?;
     writer.flush()?;
     Ok(())
 }
@@ -41,14 +50,21 @@ impl Store {
     /// Losing preferences is annoying; refusing to launch is worse.
     pub fn load<T: DeserializeOwned + Default>(&self, name: &str) -> T {
         let path = self.path(name);
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(file) = std::fs::File::open(&path) else {
             return T::default();
         };
+        // Stream from disk instead of reading the entire file (which can be
+        // 5–12 MB for servers.json) into one contiguous String in RAM.
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
         // Notepad and PowerShell write UTF-8 with a byte-order mark, which
         // serde_json rejects outright. A hand-edited file must not cost the
         // user their server list.
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        match serde_json::from_str(text) {
+        if let Ok(buf) = reader.fill_buf() {
+            if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                reader.consume(3);
+            }
+        }
+        match serde_json::from_reader(reader) {
             Ok(value) => value,
             Err(_) => {
                 // Keep the damaged file around so the user can recover by hand.
@@ -62,6 +78,14 @@ impl Store {
         let final_path = self.path(name);
         let tmp_path = final_path.with_extension("json.tmp");
         write_json(&tmp_path, value)?;
+        std::fs::rename(&tmp_path, &final_path)?;
+        Ok(())
+    }
+
+    pub fn save_compact<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
+        let final_path = self.path(name);
+        let tmp_path = final_path.with_extension("json.tmp");
+        write_json_compact(&tmp_path, value)?;
         std::fs::rename(&tmp_path, &final_path)?;
         Ok(())
     }

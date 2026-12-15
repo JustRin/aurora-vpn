@@ -240,6 +240,9 @@ fn repaint_ambient(ui: &AppWindow) {
     if size.width == 0 || size.height == 0 {
         return;
     }
+    // Освобождаем прошлый полноэкранный буфер до выделения нового, чтобы на
+    // ресайзе и смене темы не держать в RAM две копии (до 6–12 МБ разом).
+    ui.set_ambient(slint::Image::default());
     let theme = ui.global::<Theme>();
     let glows = [theme.get_glow_a(), theme.get_glow_b(), theme.get_glow_c()];
     ui.set_ambient(ambient_image(size.width, size.height, theme.get_bg(), glows));

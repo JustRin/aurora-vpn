@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use chrono::Datelike;
@@ -26,6 +26,10 @@ use tokio::sync::Mutex;
 
 use crate::error::{AppError, Result};
 use crate::state::AppState;
+
+/// Кэш стран: адрес сервера → интернированная запись страны.
+/// Тысячи адресов из FREE делят ~60 общих `Arc<Country>` вместо тысяч копий названий.
+pub type CountryMap = HashMap<String, Arc<Country>>;
 
 /// Файл базы в папке данных.
 const DB_FILE: &str = "dbip-country.mmdb";
@@ -52,6 +56,56 @@ pub struct Country {
     pub code: String,
     pub ru: String,
     pub en: String,
+}
+
+/// Повторно использовать один и тот же `Arc<Country>` для всех адресов одной страны.
+pub fn intern_country(country: Country) -> Arc<Country> {
+    static INTERN: OnceLock<std::sync::Mutex<Vec<Weak<Country>>>> = OnceLock::new();
+    let mut table = INTERN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut found: Option<Arc<Country>> = None;
+    table.retain(|weak| match weak.upgrade() {
+        Some(arc) => {
+            if found.is_none() && *arc == country {
+                found = Some(arc);
+            }
+            true
+        }
+        None => false,
+    });
+    if let Some(arc) = found {
+        return arc;
+    }
+    let arc = Arc::new(country);
+    table.push(Arc::downgrade(&arc));
+    arc
+}
+
+/// Убрать из кэша стран адреса, которых больше нет ни у одного сервера,
+/// сжать таблицу и сохранить обновлённый файл на диск.
+pub fn prune_to_nodes(state: &AppState) -> Option<Arc<CountryMap>> {
+    let valid: HashSet<String> = state
+        .nodes
+        .read()
+        .iter()
+        .map(|n| n.address.clone())
+        .collect();
+    let mut cache = state.countries.write();
+    if cache.keys().all(|addr| valid.contains(addr)) {
+        return None;
+    }
+    let mut kept: CountryMap = cache
+        .iter()
+        .filter(|(addr, _)| valid.contains(addr.as_str()))
+        .map(|(addr, country)| (addr.clone(), Arc::clone(country)))
+        .collect();
+    kept.shrink_to_fit();
+    let next = Arc::new(kept);
+    *cache = next.clone();
+    let _ = state.store.save_compact(CACHE, &*next);
+    Some(next)
 }
 
 pub fn db_path(state: &AppState) -> PathBuf {
@@ -81,15 +135,15 @@ fn candidate_months(now: chrono::DateTime<chrono::Utc>) -> [(i32, u32); 2] {
 }
 
 fn build_client(proxy: Option<&str>, timeout: Duration) -> Result<reqwest::Client> {
-    let builder = crate::net::http_builder()
-        .timeout(timeout)
-        .no_proxy()
-        .user_agent("Aurora-VPN/0.1");
-    let builder = match proxy {
-        Some(url) => builder.proxy(reqwest::Proxy::all(url)?),
-        None => builder,
-    };
-    Ok(builder.build()?)
+    match proxy {
+        None => Ok(crate::net::direct_client()),
+        Some(url) => Ok(crate::net::http_builder()
+            .timeout(timeout)
+            .no_proxy()
+            .proxy(reqwest::Proxy::all(url)?)
+            .user_agent("Aurora-VPN/0.1")
+            .build()?),
+    }
 }
 
 fn has_non_empty_file(path: &Path) -> bool {
@@ -146,10 +200,10 @@ pub async fn ensure_db_via(state: &AppState, proxy: Option<&str>) -> Result<Path
 }
 
 async fn fetch(client: &reqwest::Client, url: &str, path: &Path) -> Result<()> {
-    use std::io::Read;
-
     let packed = client
         .get(url)
+        .header(reqwest::header::USER_AGENT, "Aurora-VPN/0.1")
+        .timeout(DB_TIMEOUT)
         .send()
         .await?
         .error_for_status()?
@@ -157,22 +211,29 @@ async fn fetch(client: &reqwest::Client, url: &str, path: &Path) -> Result<()> {
         .await?;
 
     // Распаковка — работа для отдельного потока: восемь мегабайт gzip заметно
-    // дольше, чем стоит держать чужую задачу рантайма.
+    // дольше, чем стоит держать чужую задачу рантайма. Потоково на диск без
+    // промежуточного 30 МБ буфера в куче.
     let target = path.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut plain = Vec::new();
-        flate2::read::GzDecoder::new(&packed[..]).read_to_end(&mut plain)?;
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
         // Через временный файл с проверкой формата: оборванная или битая
         // загрузка не должна подменить готовую базу.
         let temp = target.with_extension("part");
-        std::fs::write(&temp, &plain)?;
-        if let Err(err) = maxminddb::Reader::from_source(plain) {
+        {
+            let mut decoder = flate2::read::GzDecoder::new(&packed[..]);
+            let mut out = std::io::BufWriter::new(std::fs::File::create(&temp)?);
+            std::io::copy(&mut decoder, &mut out)?;
+            std::io::Write::flush(&mut out)?;
+        }
+        drop(packed);
+        let check = maxminddb::Reader::open_mmap(&temp);
+        if let Err(err) = check {
             let _ = std::fs::remove_file(&temp);
             return Err(AppError::msg(format!("база стран повреждена: {err}")));
         }
+        drop(check);
         // На Windows `rename` падает, если целевой файл уже существует.
         let _ = std::fs::remove_file(&target);
         std::fs::rename(&temp, &target)?;
@@ -275,7 +336,9 @@ async fn query_doh_endpoint(
     let url = reqwest::Url::parse_with_params(endpoint, &[("name", host), ("type", rr_type)]).ok()?;
     let resp = client
         .get(url)
+        .header(reqwest::header::USER_AGENT, "Aurora-VPN/0.1")
         .header(reqwest::header::ACCEPT, "application/dns-json")
+        .timeout(RESOLVE_TIMEOUT)
         .send()
         .await
         .ok()?
@@ -332,7 +395,7 @@ async fn resolve(address: &str, doh_clients: &[reqwest::Client]) -> Option<IpAdd
 pub async fn resolve_nodes_via(
     state: &AppState,
     proxy: Option<&str>,
-) -> Result<Option<Arc<HashMap<String, Country>>>> {
+) -> Result<Option<Arc<CountryMap>>> {
     let unknown: HashSet<String> = {
         let known = state.countries.read();
         let nodes = state.nodes.read();
@@ -391,13 +454,14 @@ pub async fn resolve_nodes_via(
         return Ok(None);
     }
     Arc::make_mut(&mut cache).extend(found);
-    let _ = state.store.save(CACHE, &*cache);
+    let _ = state.store.save_compact(CACHE, &*cache);
     Ok(Some(cache.clone()))
 }
 
-/// Разобрать базу один раз на всю пачку адресов.
-fn lookup_all(db: &Path, addresses: &[(String, IpAddr)]) -> HashMap<String, Country> {
-    let reader = match maxminddb::Reader::open_readfile(db) {
+/// Разобрать базу один раз на всю пачку адресов через отображение файла (mmap),
+/// не вычитывая 25–30 МБ базы в приватную кучу процесса.
+fn lookup_all(db: &Path, addresses: &[(String, IpAddr)]) -> CountryMap {
+    let reader = match maxminddb::Reader::open_mmap(db) {
         Ok(reader) => reader,
         Err(_) => {
             // Повреждённый файл на диске не должен навсегда блокировать загрузку.
@@ -405,30 +469,33 @@ fn lookup_all(db: &Path, addresses: &[(String, IpAddr)]) -> HashMap<String, Coun
             return HashMap::new();
         }
     };
-    addresses
-        .iter()
-        .filter_map(|(address, ip)| {
-            let record: maxminddb::geoip2::Country = reader.lookup(*ip).ok()??;
-            let country = record.country?;
-            let name = |lang: &str| {
-                country
-                    .names
-                    .as_ref()
-                    .and_then(|names| names.get(lang))
-                    .map(|value| value.to_string())
-                    .unwrap_or_default()
-            };
-            let code = country.iso_code?.to_uppercase();
-            Some((
-                address.clone(),
-                Country {
-                    ru: name("ru"),
-                    en: name("en"),
-                    code,
-                },
-            ))
-        })
-        .collect()
+    let mut out = HashMap::with_capacity(addresses.len());
+    for (address, ip) in addresses {
+        let Ok(Some(record)) = reader.lookup::<maxminddb::geoip2::Country>(*ip) else {
+            continue;
+        };
+        let Some(country) = record.country else {
+            continue;
+        };
+        let Some(iso) = country.iso_code else {
+            continue;
+        };
+        let name = |lang: &str| {
+            country
+                .names
+                .as_ref()
+                .and_then(|names| names.get(lang))
+                .map(|value| value.to_string())
+                .unwrap_or_default()
+        };
+        let entry = intern_country(Country {
+            ru: name("ru"),
+            en: name("en"),
+            code: iso.to_uppercase(),
+        });
+        out.insert(address.clone(), entry);
+    }
+    out
 }
 
 /// Убрать то, что осталось от прежней базы SagerNet. Файлы наши, лежат в нашей

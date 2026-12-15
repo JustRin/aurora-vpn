@@ -526,6 +526,7 @@ dependencies = [
  "bytes",
  "cfb-mode",
  "chacha20 0.9.1",
+ "chacha20poly1305",
  "crc32fast",
  "flate2",
  "fnv",
@@ -3862,6 +3863,7 @@ dependencies = [
  "ipnetwork",
  "log",
  "memchr",
+ "memmap2",
  "serde",
  "thiserror 2.0.20",
 ]

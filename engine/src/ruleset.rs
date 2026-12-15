@@ -138,6 +138,7 @@ impl DomainSet {
             }
         }
         ranks.push(count);
+        selects.shrink_to_fit();
         Ok(Self { leaves, bitmap, labels, ranks, selects })
     }
 
@@ -263,6 +264,8 @@ impl IpSet {
         }
         set.v4.sort_unstable();
         set.v6.sort_unstable();
+        set.v4.shrink_to_fit();
+        set.v6.shrink_to_fit();
         Ok(set)
     }
 
@@ -359,14 +362,25 @@ pub struct RuleSet {
 
 impl RuleSet {
     pub fn load(path: &std::path::Path) -> io::Result<Self> {
-        Self::parse(&std::fs::read(path)?)
+        let mut file = io::BufReader::with_capacity(64 * 1024, std::fs::File::open(path)?);
+        let mut head = [0u8; 4];
+        file.read_exact(&mut head)?;
+        if &head[..3] != b"SRS" {
+            return Err(invalid("srs: это не набор правил sing-box"));
+        }
+        Self::parse_body(flate2::read::ZlibDecoder::new(file))
     }
 
+    #[cfg(test)]
     pub fn parse(data: &[u8]) -> io::Result<Self> {
         if data.len() < 4 || &data[..3] != b"SRS" {
             return Err(invalid("srs: это не набор правил sing-box"));
         }
-        let mut r = io::BufReader::new(flate2::read::ZlibDecoder::new(&data[4..]));
+        Self::parse_body(flate2::read::ZlibDecoder::new(&data[4..]))
+    }
+
+    fn parse_body<R: Read>(stream: R) -> io::Result<Self> {
+        let mut r = io::BufReader::new(stream);
         let count = read_len(&mut r)?;
         let mut rules = Vec::with_capacity(count.min(1024));
         for _ in 0..count {
@@ -376,6 +390,7 @@ impl RuleSet {
                 other => return Err(invalid(format!("srs: тип правила {other}"))),
             }
         }
+        rules.shrink_to_fit();
         Ok(Self { rules })
     }
 

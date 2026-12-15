@@ -60,7 +60,7 @@ image = { version = "0.25", default-features = false, features = [
   "webp",
 ] }
 # База стран DB-IP: формат MaxMind, отдаётся упакованной.
-maxminddb = "0.26"
+maxminddb = { version = "0.26", features = ["mmap"] }
 flate2 = "1"
 # Разрешает выбор языка «как в системе» там, где до интерфейса ещё не дошло.
 sys-locale = "0.3"

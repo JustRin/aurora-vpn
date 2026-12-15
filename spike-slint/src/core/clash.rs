@@ -156,18 +156,16 @@ impl ClashApi {
             fast_telemetry: Arc::new(AtomicBool::new(true)),
             base: format!("http://127.0.0.1:{port}"),
             secret: secret.to_string(),
-            http: crate::net::http_builder()
-                .timeout(Duration::from_secs(15))
-                // The controller is on loopback; a system proxy must not intercept it.
-                .no_proxy()
-                .build()
-                .unwrap_or_default(),
+            // The controller is on loopback; reuse the shared direct client so
+            // connecting does not spin up another TLS stack / connection pool.
+            http: crate::net::direct_client(),
         }
     }
 
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         self.http
             .request(method, format!("{}{path}", self.base))
+            .timeout(Duration::from_secs(15))
             .bearer_auth(&self.secret)
     }
 

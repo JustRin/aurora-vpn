@@ -14,11 +14,12 @@ const md5 = (data) => createHash("md5").update(data).digest();
 for (const { method, password, port } of methods) {
   const first = md5(password);
   const key = Buffer.concat([first, md5(Buffer.concat([first, Buffer.from(password)]))]);
+  const keyLen = method.includes("-128-") || method === "rc4-md5" ? 16 : method.includes("-192-") ? 24 : 32;
   const ivSize = method === "chacha20-ietf" ? 12 : 16;
   function cipher(make, iv) {
     if (method === "rc4-md5") return make("rc4", md5(Buffer.concat([first, iv])), null);
     if (method === "chacha20-ietf") return make("chacha20", key, Buffer.concat([Buffer.alloc(4), iv]));
-    return make("aes-256-cfb", key, iv);
+    return make(method, key.subarray(0, keyLen), iv);
   }
 
   net.createServer((client) => {

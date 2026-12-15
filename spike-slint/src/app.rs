@@ -39,7 +39,7 @@ pub enum Event {
     /// конце; значения по одному подъезжают своим чередом в Latency.
     Measuring(std::collections::HashSet<String>),
     /// Адрес узла → страна.
-    Countries(Arc<HashMap<String, crate::core::geoip::Country>>),
+    Countries(Arc<crate::core::geoip::CountryMap>),
     UpdateProgress(UpdateProgress),
     /// Найдено ядро от прошлого сеанса: спросить, снимать ли его.
     Orphan(crate::core::process::Orphan),
@@ -52,10 +52,11 @@ static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 pub fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
         // Трафик обрабатывает свой рантайм Aura. Подпискам и командам
-        // интерфейса не нужен ещё один пул на все логические процессоры.
-        let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 4);
+        // интерфейса хватает двух рабочих потоков и небольшого blocking-пула.
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(workers)
+            .worker_threads(2)
+            .max_blocking_threads(8)
+            .thread_keep_alive(std::time::Duration::from_secs(10))
             .enable_all()
             .build()
             .expect("не удалось запустить рантайм tokio")

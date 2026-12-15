@@ -388,6 +388,11 @@ pub fn on_close(ui: &AppWindow, handle: &AppHandle) {
         // окно остаётся живым, со своим содержимым и своим местом на экране,
         // и возвращается мгновенно.
         ui.window().with_winit_window(|window| window.set_visible(false));
+        // Пока окно в трее, полноэкранный буфер фона (2.6–6 МБ) и кэш иконок
+        // пикера процессов не нужны — `shell::show` пересоберёт фон при показе.
+        ui.set_ambient(slint::Image::default());
+        crate::icons::clear_ephemeral();
+        crate::sys::procs::trim_memory();
     } else {
         quit(handle);
     }
