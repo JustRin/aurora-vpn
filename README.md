@@ -86,6 +86,7 @@ The builds are not signed with an Apple Developer ID. Download the `.pkg`: when 
 
 ## Documentation
 
+- **[Security policy](SECURITY.md)** — reporting vulnerabilities, shared computers and LAN access.
 - **[How it works](docs/architecture.md)** — the two-engine setup, routing rule order, split tunneling and DNS, autostart, Android/libbox.
 - **[Building from source](docs/architecture.md#building-from-source)** — requirements and commands for every platform.
 
