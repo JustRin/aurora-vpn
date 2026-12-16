@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use i_slint_backend_winit::WinitWindowAccessor;
@@ -174,9 +174,9 @@ pub fn install(ui: &AppWindow, handle: &AppHandle) {
     {
         let weak = ui.as_weak();
         let handle = handle.clone();
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             dispatch(&event.id, &weak, &handle);
-        }));
+        })));
     }
     {
         let weak = ui.as_weak();

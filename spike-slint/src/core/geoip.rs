@@ -228,7 +228,7 @@ async fn fetch(client: &reqwest::Client, url: &str, path: &Path) -> Result<()> {
             std::io::Write::flush(&mut out)?;
         }
         drop(packed);
-        let check = maxminddb::Reader::open_mmap(&temp);
+        let check = maxminddb::Reader::open_readfile(&temp);
         if let Err(err) = check {
             let _ = std::fs::remove_file(&temp);
             return Err(AppError::msg(format!("база стран повреждена: {err}")));
@@ -461,7 +461,9 @@ pub async fn resolve_nodes_via(
 /// Разобрать базу один раз на всю пачку адресов через отображение файла (mmap),
 /// не вычитывая 25–30 МБ базы в приватную кучу процесса.
 fn lookup_all(db: &Path, addresses: &[(String, IpAddr)]) -> CountryMap {
-    let reader = match maxminddb::Reader::open_mmap(db) {
+    // SAFETY: Обновление заменяет готовую базу через rename. Уже открытый
+    // файл не перезаписывается и не обрезается до завершения чтения.
+    let reader = match unsafe { maxminddb::Reader::open_mmap(db) } {
         Ok(reader) => reader,
         Err(_) => {
             // Повреждённый файл на диске не должен навсегда блокировать загрузку.
@@ -471,26 +473,19 @@ fn lookup_all(db: &Path, addresses: &[(String, IpAddr)]) -> CountryMap {
     };
     let mut out = HashMap::with_capacity(addresses.len());
     for (address, ip) in addresses {
-        let Ok(Some(record)) = reader.lookup::<maxminddb::geoip2::Country>(*ip) else {
+        let Ok(Some(record)) = reader
+            .lookup(*ip)
+            .and_then(|result| result.decode::<maxminddb::geoip2::Country>())
+        else {
             continue;
         };
-        let Some(country) = record.country else {
-            continue;
-        };
+        let country = record.country;
         let Some(iso) = country.iso_code else {
             continue;
         };
-        let name = |lang: &str| {
-            country
-                .names
-                .as_ref()
-                .and_then(|names| names.get(lang))
-                .map(|value| value.to_string())
-                .unwrap_or_default()
-        };
         let entry = intern_country(Country {
-            ru: name("ru"),
-            en: name("en"),
+            ru: country.names.russian.unwrap_or_default().to_owned(),
+            en: country.names.english.unwrap_or_default().to_owned(),
             code: iso.to_uppercase(),
         });
         out.insert(address.clone(), entry);

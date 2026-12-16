@@ -452,22 +452,14 @@ fn lookup_all(db: &Path, addresses: &[(String, IpAddr)]) -> HashMap<String, Coun
     addresses
         .iter()
         .filter_map(|(address, ip)| {
-            let record: maxminddb::geoip2::Country = reader.lookup(*ip).ok()??;
-            let country = record.country?;
-            let name = |lang: &str| {
-                country
-                    .names
-                    .as_ref()
-                    .and_then(|names| names.get(lang))
-                    .map(|value| value.to_string())
-                    .unwrap_or_default()
-            };
+            let record: maxminddb::geoip2::Country = reader.lookup(*ip).ok()?.decode().ok()??;
+            let country = record.country;
             let code = country.iso_code?.to_uppercase();
             Some((
                 address.clone(),
                 Country {
-                    ru: name("ru"),
-                    en: name("en"),
+                    ru: country.names.russian.unwrap_or_default().to_owned(),
+                    en: country.names.english.unwrap_or_default().to_owned(),
                     code,
                 },
             ))

@@ -6,7 +6,7 @@ version = "0.0.0"
 description = "VPN client for VLESS, VMess, Trojan, Shadowsocks, Hysteria2 and TUIC servers, powered by sing-box"
 authors = ["Aurora VPN"]
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.94"
 
 [lib]
 # `_lib` suffix keeps the desktop binary and the mobile cdylib from colliding.
@@ -14,11 +14,11 @@ name = "aurora_vpn_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2.6", features = [] }
+tauri-build = { version = "2.8", features = [] }
 
 [dependencies]
-tauri = { version = "2.11", features = ["tray-icon", "image-png"] }
-tauri-plugin-dialog = "2.7"
+tauri = { version = "2.13", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2.9"
 tauri-plugin-opener = "2.5"
 # The «Paste» button next to the import box. Through a plugin rather than
 # `navigator.clipboard.readText()`: WebKit only lets a page read the clipboard
@@ -52,7 +52,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 # Already in the tree through `image`'s PNG decoder.
 flate2 = "1"
 # База стран DB-IP: формат MaxMind, отдаётся упакованной.
-maxminddb = "0.26"
+maxminddb = "0.27"
 
 # QR codes as an import source. `rqrr` finds and reads the code, `image` turns
 # whatever the user picked — a screenshot from the gallery, a photo, a saved
@@ -102,8 +102,8 @@ tauri-plugin-single-instance = "2.4"
 # camera — wry connects nothing to `permission-request`, and WebKit's own
 # default for an unhandled request is to refuse it. Versions as wry pulls them.
 [target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.18"
-webkit2gtk = "2.0"
+gtk = "0.19"
+webkit2gtk = "3"
 
 # The effective uid is the one root check that holds on every Unix we ship to:
 # macOS has no /proc to probe, and `$EUID` is a bash-internal variable that a
@@ -142,8 +142,8 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 winreg = "0.56"
 # Same versions as the wry/tauri stack, so the COM types are shared — used to
 # put WebView2 into its Low memory-usage mode, which tauri does not expose.
-webview2-com = "0.38"
-windows-core = "0.61"
+webview2-com = "0.39"
+windows-core = "0.62"
 windows = { version = "0.62", features = [
   "Win32_Foundation",
   # «Scan the QR code from the screen»: BitBlt out of the desktop's own
