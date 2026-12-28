@@ -143,6 +143,7 @@ pub async fn start(opts: &InboundOpts, ctx: Arc<Context>, tun_fd: Option<i32>) -
     let device = Arc::new(AndroidTun { fd, pipe: pipe.clone(), metrics: ctx.tracker.metrics.clone() });
     let dev_dyn: Arc<dyn Device> = device.clone();
 
+    let mtu = if opts.mtu == 0 { 1400 } else { opts.mtu as usize };
     let (udp_tx, udp_rx) = mpsc::channel(UDP_QUEUE);
     let shared = Shared {
         device: dev_dyn.clone(),
@@ -151,13 +152,13 @@ pub async fn start(opts: &InboundOpts, ctx: Arc<Context>, tun_fd: Option<i32>) -
         v6: v6.as_ref().map(|p| Endpoints { tun: p.tun.into(), server: p.server.into() }),
         listen_v4: 0,
         listen_v6: 0,
+        tun_mtu: mtu,
         clock: Arc::new(AtomicU64::new(0)),
         udp: udp_tx.clone(),
         metrics: ctx.tracker.metrics.clone(),
     };
     tokio::spawn(udp_dispatch(udp_rx, shared, ctx.clone()));
 
-    let mtu = if opts.mtu == 0 { 9000 } else { opts.mtu as usize };
     let v4_pair = v4.as_ref().map(|p| (p.tun, p.bits));
     let v6_pair = v6.as_ref().map(|p| (p.tun, p.bits));
     let rt = tokio::runtime::Handle::current();

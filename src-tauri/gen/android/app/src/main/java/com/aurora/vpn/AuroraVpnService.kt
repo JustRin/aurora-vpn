@@ -4,8 +4,10 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.IpPrefix
 import android.net.Uri
@@ -14,6 +16,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import io.nekohasekai.libbox.CommandServer
@@ -81,6 +84,9 @@ class AuroraVpnService : VpnService(), CommandServerHandler {
 
     @Volatile
     private var auraMonitor: DefaultNetworkMonitor? = null
+
+    private var auraWakeReceiver: BroadcastReceiver? = null
+    private var screenOffAtElapsed: Long = 0L
 
     private var auraStatsStop: AtomicBoolean? = null
 
@@ -258,9 +264,79 @@ class AuroraVpnService : VpnService(), CommandServerHandler {
         auraMonitor = monitor
         monitor.start()
 
+        registerAuraWakeReceiver()
+
         val error = AuraNative.start(configPath, pfd.fd, logPath, this)
         if (error != null) throw IllegalStateException(error)
         auraRunning = true
+    }
+
+    /** При выходе из Doze или после долгого сна экрана сбрасываем пулы DNS и XUDP. */
+    private fun registerAuraWakeReceiver() {
+        unregisterAuraWakeReceiver()
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (!auraRunning) return
+                when (intent.action) {
+                    PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
+                        if (Build.VERSION.SDK_INT >= 23 && !pm.isDeviceIdleMode) {
+                            notifyAuraNetworkChange("exit Doze")
+                        }
+                    }
+                    Intent.ACTION_SCREEN_OFF -> {
+                        screenOffAtElapsed = SystemClock.elapsedRealtime()
+                    }
+                    Intent.ACTION_SCREEN_ON -> {
+                        val sleptMs = if (screenOffAtElapsed > 0L) {
+                            SystemClock.elapsedRealtime() - screenOffAtElapsed
+                        } else {
+                            0L
+                        }
+                        screenOffAtElapsed = 0L
+                        if (sleptMs >= WAKE_RESET_AFTER_MS) {
+                            notifyAuraNetworkChange("screen on after ${sleptMs}ms")
+                        }
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            if (Build.VERSION.SDK_INT >= 23) {
+                addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+            }
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(receiver, filter)
+            }
+            auraWakeReceiver = receiver
+        } catch (e: Exception) {
+            Log.w(TAG, "registerAuraWakeReceiver: ${e.message}")
+        }
+    }
+
+    private fun unregisterAuraWakeReceiver() {
+        val receiver = auraWakeReceiver ?: return
+        auraWakeReceiver = null
+        screenOffAtElapsed = 0L
+        try {
+            unregisterReceiver(receiver)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun notifyAuraNetworkChange(reason: String) {
+        Log.d(TAG, "notifyNetworkChange ($reason)")
+        try {
+            AuraNative.notifyNetworkChange()
+        } catch (e: Exception) {
+            Log.w(TAG, "notifyNetworkChange: ${e.message}")
+        }
     }
 
     private fun openAuraTun(root: JSONObject): ParcelFileDescriptor {
@@ -277,7 +353,9 @@ class AuroraVpnService : VpnService(), CommandServerHandler {
 
         val builder = Builder()
         builder.setSession("Aurora VPN")
-        val mtu = tun.optInt("mtu", 9000).let { if (it <= 0) 9000 else it }
+        val mtu = tun.optInt("mtu", DEFAULT_ANDROID_MTU).let {
+            if (it <= 0 || it > MAX_ANDROID_MTU) DEFAULT_ANDROID_MTU else it.coerceAtLeast(MIN_ANDROID_MTU)
+        }
         builder.setMtu(mtu)
         if (Build.VERSION.SDK_INT >= 29) {
             builder.setMetered(false)
@@ -602,6 +680,7 @@ class AuroraVpnService : VpnService(), CommandServerHandler {
             auraStatsStop?.set(true)
             auraStatsStop = null
         }
+        unregisterAuraWakeReceiver()
         auraMonitor?.stop()
         auraMonitor = null
         if (auraRunning) {
@@ -874,5 +953,9 @@ class AuroraVpnService : VpnService(), CommandServerHandler {
         const val ACTION_CONNECT = "com.aurora.vpn.CONNECT"
         const val EXTRA_CONFIG_PATH = "configPath"
         const val EXTRA_ENGINE = "engine"
+        const val DEFAULT_ANDROID_MTU = 1400
+        const val MIN_ANDROID_MTU = 1280
+        const val MAX_ANDROID_MTU = 1500
+        const val WAKE_RESET_AFTER_MS = 30_000L
     }
 }

@@ -198,12 +198,13 @@ pub async fn start(opts: &InboundOpts, ctx: Arc<Context>, auto_detect: bool) -> 
         set_bypass_active(true);
     }
 
+    let mtu = if opts.mtu == 0 { 9000 } else { opts.mtu };
     let addressing = route::Addressing {
         v4: v4.as_ref().map(|p| (p.tun, p.server, p.bits)),
         v6: v6.as_ref().map(|p| (p.tun, p.bits)),
         dns_v4: v4.as_ref().map(|p| p.server).unwrap_or(Ipv4Addr::UNSPECIFIED),
         dns_v6: v6.as_ref().map(|p| p.server),
-        mtu: if opts.mtu == 0 { 9000 } else { opts.mtu },
+        mtu,
         auto_route: opts.auto_route,
         strict_route: opts.strict_route,
         exclude: opts.route_exclude_address.clone(),
@@ -220,7 +221,7 @@ pub async fn start(opts: &InboundOpts, ctx: Arc<Context>, auto_detect: bool) -> 
     }
 
     let dev: Arc<dyn Device> = device;
-    super::run(dev, v4.as_ref(), v6.as_ref(), ctx, Box::new(cleanup)).await
+    super::run(dev, v4.as_ref(), v6.as_ref(), mtu as usize, ctx, Box::new(cleanup)).await
 }
 
 async fn watch_interface(

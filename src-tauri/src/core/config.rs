@@ -721,12 +721,20 @@ pub fn build_for(input: &BuildInput, aura_native: bool) -> Result<BuiltConfig> {
         if settings.ipv6 {
             address.push("fdfe:dcba:9876::1/126".to_string());
         }
+        #[cfg(target_os = "android")]
+        let tun_mtu = if settings.tun_mtu == 0 || settings.tun_mtu > 1500 {
+            1400
+        } else {
+            settings.tun_mtu.max(1280)
+        };
+        #[cfg(not(target_os = "android"))]
+        let tun_mtu = settings.tun_mtu;
         #[allow(unused_mut)]
         let mut tun = json!({
             "type": "tun",
             "tag": "tun-in",
             "address": address,
-            "mtu": settings.tun_mtu,
+            "mtu": tun_mtu,
             "auto_route": true,
             "strict_route": settings.strict_route,
             "stack": settings.tun_stack.as_str()

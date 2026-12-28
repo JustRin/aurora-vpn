@@ -109,6 +109,8 @@ pub struct Settings {
     /// Разовый переезд на Aura (ноябрь 2026): прежний выбор sing-box был
     /// значением по умолчанию, а не решением. Дальше выбор пользователя.
     pub aura_default_applied: bool,
+    /// Разовый переезд `dns_remote` с голого IP `1.1.1.1` на DoH.
+    pub dns_doh_applied: bool,
 }
 
 /// Адрес замера задержки. Именно http, не https: после дозвона до узла https
@@ -117,6 +119,13 @@ pub struct Settings {
 pub const LATENCY_URL: &str = "http://www.gstatic.com/generate_204";
 /// Прежнее значение по умолчанию; `migrate` заменяет его на `LATENCY_URL`.
 const OLD_LATENCY_URL: &str = "https://www.gstatic.com/generate_204";
+/// Дефолтный удалённый DNS: DoH по IP SAN `1.1.1.1` без bootstrap и без потерь XUDP.
+pub const DEFAULT_DNS_REMOTE: &str = "https://1.1.1.1/dns-query";
+/// Дефолтный прямой DNS: IP (у `77.88.8.8` сертификат выдан на `common.dot.dns.yandex.net`,
+/// а не на IP; в `aura-engine` для UDP предусмотрен автопереход на TCP/53).
+pub const DEFAULT_DNS_DIRECT: &str = "77.88.8.8";
+const OLD_DNS_REMOTE_UDP: &str = "1.1.1.1";
+const INVALID_DNS_DIRECT_DOH: &str = "https://77.88.8.8/dns-query";
 
 /// Кто выбирает сервер. Стратегии описаны в core/balancer.rs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -149,8 +158,8 @@ impl Default for Settings {
 
             log_level: "info".into(),
 
-            dns_remote: "1.1.1.1".into(),
-            dns_direct: "77.88.8.8".into(),
+            dns_remote: DEFAULT_DNS_REMOTE.into(),
+            dns_direct: DEFAULT_DNS_DIRECT.into(),
             dns_strategy: "prefer_ipv4".into(),
             fake_ip: false,
 
@@ -174,6 +183,7 @@ impl Default for Settings {
             // false и у нового файла: serde берёт недостающие поля отсюда, и
             // только так переезд сработает для старых файлов без этого поля.
             aura_default_applied: false,
+            dns_doh_applied: false,
             // Refresh once a day out of the box: a silently stale server list is
             // the most common way one of these clients stops working.
             sub_auto_update_min: 1440,
@@ -218,6 +228,7 @@ impl Settings {
             balancer_tolerance_ms: _,
             auto_select: _,
             aura_default_applied: _,
+            dns_doh_applied: _,
             // UI-only: never part of the generated document.
             auto_connect: _,
             start_minimized: _,
@@ -275,6 +286,18 @@ impl Settings {
         }
         if self.latency_url == OLD_LATENCY_URL {
             self.latency_url = LATENCY_URL.into();
+            changed = true;
+        }
+        if !self.dns_doh_applied {
+            self.dns_doh_applied = true;
+            if self.dns_remote.trim() == OLD_DNS_REMOTE_UDP {
+                self.dns_remote = DEFAULT_DNS_REMOTE.into();
+            }
+            changed = true;
+        }
+        // Сертификат 77.88.8.8 выдан на common.dot.dns.yandex.net, а не на IP.
+        if self.dns_direct.trim().trim_end_matches('/').eq_ignore_ascii_case(INVALID_DNS_DIRECT_DOH) {
+            self.dns_direct = DEFAULT_DNS_DIRECT.into();
             changed = true;
         }
         changed
@@ -418,27 +441,54 @@ mod tests {
         assert!(explicit.migrate());
         assert_eq!(explicit.balancer, Balancer::Failover);
 
-        let mut untouched = Settings { aura_default_applied: true, ..Settings::default() };
+        let mut untouched = Settings {
+            aura_default_applied: true,
+            dns_doh_applied: true,
+            ..Settings::default()
+        };
         assert!(!untouched.migrate());
     }
 
     #[test]
     fn the_latency_probe_moves_off_https_once() {
         let mut old: Settings = serde_json::from_str(
-            r#"{"aura_default_applied": true, "latencyUrl": "https://www.gstatic.com/generate_204"}"#,
+            r#"{"aura_default_applied": true, "dnsDohApplied": true, "latencyUrl": "https://www.gstatic.com/generate_204"}"#,
         )
         .unwrap();
         old.aura_default_applied = true;
+        old.dns_doh_applied = true;
         assert!(old.migrate());
         assert_eq!(old.latency_url, super::LATENCY_URL);
         assert!(!old.migrate());
         // Свой адрес пользователя не трогаем.
         let mut custom = Settings {
             aura_default_applied: true,
+            dns_doh_applied: true,
             latency_url: "https://example.com/ping".into(),
             ..Settings::default()
         };
         assert!(!custom.migrate());
+    }
+
+    #[test]
+    fn remote_dns_migrates_to_doh_once_and_broken_direct_doh_heals() {
+        let mut old: Settings =
+            serde_json::from_str(r#"{"dnsRemote": "1.1.1.1", "auraDefaultApplied": true}"#).unwrap();
+        assert!(old.migrate());
+        assert_eq!(old.dns_remote, "https://1.1.1.1/dns-query");
+        assert!(old.dns_doh_applied);
+
+        old.dns_remote = "1.1.1.1".into();
+        let mut again: Settings = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert!(!again.migrate());
+        assert_eq!(again.dns_remote, "1.1.1.1");
+
+        let mut broken_direct: Settings = serde_json::from_str(
+            r#"{"dnsDirect": "https://77.88.8.8/dns-query", "auraDefaultApplied": true, "dnsDohApplied": true}"#,
+        )
+        .unwrap();
+        assert!(broken_direct.migrate());
+        assert_eq!(broken_direct.dns_direct, "77.88.8.8");
     }
 
     #[test]

@@ -89,6 +89,31 @@ pub fn dns(data: &[u8]) -> Option<Sniffed> {
     Some(Sniffed { protocol: "dns", domain: crate::dns::question_name(data) })
 }
 
+/// DNS-запрос поверх TCP (RFC 1035 §4.2.2): 2-байтовая длина big-endian перед пакетом.
+/// Проверяем строже, чем для UDP (QR=0, Opcode=QUERY, AN=NS=0 и разбираемое имя),
+/// чтобы не перехватить не-DNS поток, случайно зашедший на порт 53.
+pub fn dns_tcp(data: &[u8]) -> Option<Sniffed> {
+    if data.len() < 14 {
+        return None;
+    }
+    let msg_len = u16_at(data, 0)?;
+    if msg_len < 12 {
+        return None;
+    }
+    let payload = data.get(2..(2 + msg_len).min(data.len()))?;
+    if payload.len() < 12 || payload[2] & 0xf8 != 0 {
+        return None;
+    }
+    let qd = u16_at(payload, 4)?;
+    let an = u16_at(payload, 6)?;
+    let ns = u16_at(payload, 8)?;
+    if qd == 0 || qd > 16 || an != 0 || ns != 0 {
+        return None;
+    }
+    let domain = crate::dns::question_name(payload)?;
+    Some(Sniffed { protocol: "dns", domain: Some(domain) })
+}
+
 fn hkdf_expand_label(secret: &[u8], label: &[u8], out_len: usize) -> Vec<u8> {
     let mut info = Vec::with_capacity(4 + 6 + label.len());
     info.extend_from_slice(&(out_len as u16).to_be_bytes());
@@ -311,5 +336,48 @@ mod tests {
         frames.push(a.len() as u8);
         frames.extend_from_slice(a);
         assert_eq!(sni_in_crypto(&frames).as_deref(), Some("quic.example"));
+    }
+
+    #[test]
+    fn dns_tcp_matches_valid_queries_and_rejects_noise() {
+        let mut payload = vec![
+            0x12, 0x34, 0x01, 0x00, // id, RD=1 (QR=0, Opcode=0)
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, // QD=1, AR=1 (EDNS0)
+        ];
+        payload.extend_from_slice(&[7]);
+        payload.extend_from_slice(b"example");
+        payload.extend_from_slice(&[3]);
+        payload.extend_from_slice(b"com");
+        payload.extend_from_slice(&[0, 0, 1, 0, 1]); // QTYPE=A, QCLASS=IN
+        // Минимальная OPT-запись в Additional.
+        payload.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
+
+        let mut frame = Vec::with_capacity(payload.len() + 2);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        frame.extend_from_slice(&payload);
+
+        let got = dns_tcp(&frame).unwrap();
+        assert_eq!(got.protocol, "dns");
+        assert_eq!(got.domain.as_deref(), Some("example.com"));
+
+        // Ответ (QR=1) не перехватывается как запрос.
+        let mut response = frame.clone();
+        response[4] |= 0x80;
+        assert!(dns_tcp(&response).is_none());
+
+        // Запись с ANCOUNT != 0 или длиной < 12 отклоняется.
+        let mut with_an = frame.clone();
+        with_an[9] = 1;
+        assert!(dns_tcp(&with_an).is_none());
+        let mut short_len = frame.clone();
+        short_len[0] = 0;
+        short_len[1] = 11;
+        assert!(dns_tcp(&short_len).is_none());
+
+        // Обрезки и мусор не паникуют.
+        for cut in 0..14 {
+            assert!(dns_tcp(&frame[..cut]).is_none());
+        }
+        assert!(dns_tcp(&[0xff; 64]).is_none());
     }
 }

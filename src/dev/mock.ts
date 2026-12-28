@@ -84,7 +84,7 @@ const snapshot: Snapshot = {
     ipv6: false,
     logLevel: "info",
     dnsRemote: "https://1.1.1.1/dns-query",
-    dnsDirect: "https://77.88.8.8/dns-query",
+    dnsDirect: "77.88.8.8",
     dnsStrategy: "prefer_ipv4",
     fakeIp: true,
     warpOverProxy: false,

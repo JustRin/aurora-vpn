@@ -21,6 +21,8 @@ use crate::tracker::{ConnGuard, Counted, Tracker};
 /// значит заставлять ждать пользователя.
 const SNIFF_BYTES: usize = 4096;
 const SNIFF_TIMEOUT: Duration = Duration::from_millis(100);
+const DNS_SNIFF_TIMEOUT: Duration = Duration::from_millis(500);
+const DNS_TCP_IDLE: Duration = Duration::from_secs(30);
 /// Одна полная запись TLS на направление. Оба буфера живут до закрытия TCP,
 /// в том числе у сотен простаивающих соединений браузера.
 const RELAY_BUF: usize = 16 * 1024;
@@ -78,6 +80,7 @@ pub fn clear() {
 pub fn on_network_change() {
     crate::common::bump_network_generation();
     if let Some(ctx) = try_global() {
+        ctx.dns.reset_pools();
         ctx.tracker.close_all();
     }
 }
@@ -85,16 +88,37 @@ pub fn on_network_change() {
 /// Подсмотреть начало потока. Прочитанное остаётся в `prefix` и уйдёт на сервер.
 pub async fn sniff_stream<R: AsyncRead + Unpin>(stream: &mut R, meta: &mut Meta, prefix: &mut Vec<u8>) {
     let mut buf = vec![0u8; SNIFF_BYTES];
-    let deadline = tokio::time::Instant::now() + SNIFF_TIMEOUT;
+    let is_dns_port = meta.destination.as_ref().is_some_and(|d| d.port == 53);
+    let deadline = tokio::time::Instant::now() + if is_dns_port { DNS_SNIFF_TIMEOUT } else { SNIFF_TIMEOUT };
     let Ok(Ok(mut filled)) = tokio::time::timeout_at(deadline, stream.read(&mut buf)).await else {
         return;
     };
     if filled == 0 {
         return;
     }
-    // Постквантовый ClientHello часто приходит двумя TCP-сегментами: если видна
-    // запись TLS Handshake, дочитываем её до конца в пределах того же дедлайна.
-    if filled >= 5 && buf[0] == 22 && buf[1] == 3 {
+    if is_dns_port {
+        // TCP/53 (RFC 1035 §4.2.2) может прийти двумя сегментами: сначала длина, потом запрос.
+        while filled < 2 {
+            match tokio::time::timeout_at(deadline, stream.read(&mut buf[filled..])).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => filled += n,
+            }
+        }
+        if filled >= 2 {
+            let msg_len = usize::from(u16::from_be_bytes([buf[0], buf[1]]));
+            if msg_len >= 12 {
+                let want = (2 + msg_len).min(SNIFF_BYTES);
+                while filled < want {
+                    match tokio::time::timeout_at(deadline, stream.read(&mut buf[filled..want])).await {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                        Ok(Ok(n)) => filled += n,
+                    }
+                }
+            }
+        }
+    } else if filled >= 5 && buf[0] == 22 && buf[1] == 3 {
+        // Постквантовый ClientHello часто приходит двумя TCP-сегментами: если видна
+        // запись TLS Handshake, дочитываем её до конца в пределах того же дедлайна.
         let want = (5 + (usize::from(buf[3]) << 8 | usize::from(buf[4]))).min(SNIFF_BYTES);
         while filled < want {
             match tokio::time::timeout_at(deadline, stream.read(&mut buf[filled..want])).await {
@@ -104,7 +128,9 @@ pub async fn sniff_stream<R: AsyncRead + Unpin>(stream: &mut R, meta: &mut Meta,
         }
     }
     buf.truncate(filled);
-    let found = sniff::tls(&buf).or_else(|| sniff::http(&buf));
+    let found = if is_dns_port { sniff::dns_tcp(&buf) } else { None }
+        .or_else(|| sniff::tls(&buf))
+        .or_else(|| sniff::http(&buf));
     if let Some(found) = found {
         meta.protocol = Some(found.protocol);
         if meta.domain.is_none() {
@@ -233,28 +259,33 @@ impl Context {
 
     async fn dns_over_tcp(&self, mut client: BoxStream, mut meta: Meta, prefix: Vec<u8>) {
         let mut pending = prefix;
+        let mut chunk = [0u8; 2048];
         loop {
             while pending.len() < 2 {
-                let mut chunk = [0u8; 2048];
-                match client.read(&mut chunk).await {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                match tokio::time::timeout(DNS_TCP_IDLE, client.read(&mut chunk)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                    Ok(Ok(n)) => pending.extend_from_slice(&chunk[..n]),
                 }
             }
-            let len = usize::from(pending[0]) << 8 | usize::from(pending[1]);
+            let len = usize::from(u16::from_be_bytes([pending[0], pending[1]]));
+            if len == 0 {
+                return;
+            }
             while pending.len() < 2 + len {
-                let mut chunk = [0u8; 2048];
-                match client.read(&mut chunk).await {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                match tokio::time::timeout(DNS_TCP_IDLE, client.read(&mut chunk)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                    Ok(Ok(n)) => pending.extend_from_slice(&chunk[..n]),
                 }
             }
             let reply = self.dns.handle_query(&pending[2..2 + len], &mut meta).await;
             pending.drain(..2 + len);
+            if reply.len() > usize::from(u16::MAX) {
+                return;
+            }
             let mut frame = Vec::with_capacity(reply.len() + 2);
             frame.extend_from_slice(&(reply.len() as u16).to_be_bytes());
             frame.extend_from_slice(&reply);
-            if client.write_all(&frame).await.is_err() {
+            if client.write_all(&frame).await.is_err() || client.flush().await.is_err() {
                 return;
             }
         }
@@ -380,4 +411,130 @@ pub enum UdpOpen {
     Session(UdpRoute),
     Dns,
     Reject,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, SocketAddr};
+
+    use crate::config::Config;
+    use crate::outbound::Outbounds;
+
+    fn dns_query_packet(name: &str, qtype: u16, id: u16) -> Vec<u8> {
+        let mut out = Vec::with_capacity(name.len() + 18);
+        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        for label in name.split('.') {
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.push(0);
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&[0, 1]);
+        out
+    }
+
+    async fn mock_dns_server(ip: [u8; 4]) -> SocketAddr {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+                if n < 12 {
+                    continue;
+                }
+                let mut reply = buf[..n].to_vec();
+                reply[2] = 0x81;
+                reply[3] = 0x80;
+                reply[6..12].copy_from_slice(&[0, 1, 0, 0, 0, 0]);
+                reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                reply.extend_from_slice(&ip);
+                let _ = sock.send_to(&reply, from).await;
+            }
+        });
+        addr
+    }
+
+    fn answer_ip(reply: &[u8]) -> Option<IpAddr> {
+        let (ips, _) = crate::dns::parse_answers(reply)?;
+        ips.into_iter().next()
+    }
+
+    #[tokio::test]
+    async fn tcp_53_is_hijacked_across_multiple_queries_and_split_frames() {
+        let direct_dns = mock_dns_server([10, 0, 0, 1]).await;
+        let remote_dns = mock_dns_server([20, 0, 0, 2]).await;
+
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "dns": {
+                "servers": [
+                    { "type": "udp", "tag": "dns-direct", "server": direct_dns.ip().to_string(), "server_port": direct_dns.port() },
+                    { "type": "udp", "tag": "dns-remote", "server": remote_dns.ip().to_string(), "server_port": remote_dns.port() }
+                ],
+                "rules": [
+                    { "domain_suffix": ["ru"], "server": "dns-direct" }
+                ],
+                "final": "dns-remote",
+                "strategy": "ipv4_only"
+            },
+            "outbounds": [{ "type": "direct", "tag": "direct" }],
+            "route": {
+                "rules": [
+                    { "action": "sniff" },
+                    { "protocol": "dns", "action": "hijack-dns" },
+                    { "ip_is_private": true, "outbound": "direct" }
+                ],
+                "final": "direct"
+            }
+        }))
+        .unwrap();
+
+        let (outbounds, _) = Outbounds::build(&cfg.outbounds, &cfg.endpoints);
+        let ctx = build(&cfg, outbounds).unwrap();
+
+        for dst in ["172.19.0.2:53", "77.88.8.8:53", "1.1.1.1:53"] {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let dst_addr: SocketAddr = dst.parse().unwrap();
+            let meta = Meta {
+                network: "tcp",
+                destination: Some(Target::from_addr(dst_addr)),
+                ..Default::default()
+            };
+            let task = tokio::spawn(ctx.clone().handle_tcp(Box::new(server), meta, true));
+
+            // 1-й запрос: зарубежный домен, специально разбит на длину и тело.
+            let q1 = dns_query_packet("instagram.com", 1, 0x1111);
+            client.write_all(&(q1.len() as u16).to_be_bytes()).await.unwrap();
+            client.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            client.write_all(&q1).await.unwrap();
+            client.flush().await.unwrap();
+
+            let r1_len = client.read_u16().await.unwrap() as usize;
+            let mut r1 = vec![0u8; r1_len];
+            client.read_exact(&mut r1).await.unwrap();
+            assert_eq!(&r1[..2], &[0x11, 0x11]);
+            assert_eq!(answer_ip(&r1), Some("20.0.0.2".parse().unwrap()), "{dst}: должен идти в dns-remote");
+
+            // 2-й запрос в том же TCP-соединении: .ru-домен должен уйти в dns-direct.
+            let q2 = dns_query_packet("yandex.ru", 1, 0x2222);
+            let mut f2 = Vec::with_capacity(q2.len() + 2);
+            f2.extend_from_slice(&(q2.len() as u16).to_be_bytes());
+            f2.extend_from_slice(&q2);
+            client.write_all(&f2).await.unwrap();
+            client.flush().await.unwrap();
+
+            let r2_len = client.read_u16().await.unwrap() as usize;
+            let mut r2 = vec![0u8; r2_len];
+            client.read_exact(&mut r2).await.unwrap();
+            assert_eq!(&r2[..2], &[0x22, 0x22]);
+            assert_eq!(answer_ip(&r2), Some("10.0.0.1".parse().unwrap()), "{dst}: должен идти в dns-direct");
+
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        }
+
+        assert_eq!(ctx.tracker.metrics.dial_fail.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
 }

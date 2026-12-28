@@ -47,7 +47,7 @@ use packet::{Parsed, PROTO_TCP, PROTO_UDP, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN};
 
 const UDP_IDLE: Duration = Duration::from_secs(60);
 pub(crate) const UDP_QUEUE: usize = 4096;
-const SESSION_QUEUE: usize = 256;
+const SESSION_QUEUE: usize = 512;
 
 /// Виртуальный адаптер платформы. Вызовы идут на каждый пакет, поэтому и приём, и
 /// отправка работают прямо с буфером устройства, без лишних копий.
@@ -171,6 +171,7 @@ pub(crate) struct Shared {
     pub(crate) v6: Option<Endpoints>,
     pub(crate) listen_v4: u16,
     pub(crate) listen_v6: u16,
+    pub(crate) tun_mtu: usize,
     pub(crate) clock: Arc<AtomicU64>,
     pub(crate) udp: mpsc::Sender<UdpMsg>,
     pub(crate) metrics: Arc<NetMetrics>,
@@ -187,6 +188,7 @@ pub(crate) async fn run(
     device: Arc<dyn Device>,
     v4: Option<&Pair<Ipv4Addr>>,
     v6: Option<&Pair<Ipv6Addr>>,
+    mtu: usize,
     ctx: Arc<Context>,
     platform: Box<dyn Any + Send + Sync>,
 ) -> Result<TunHandle, String> {
@@ -229,6 +231,7 @@ pub(crate) async fn run(
         v6: endpoints_v6,
         listen_v4,
         listen_v6,
+        tun_mtu: mtu,
         clock: clock.clone(),
         udp: udp_tx,
         metrics: ctx.tracker.metrics.clone(),
@@ -405,7 +408,15 @@ pub(crate) async fn udp_dispatch(mut rx: mpsc::Receiver<UdpMsg>, shared: Shared,
                 }
                 let (tx, session_rx) = mpsc::channel(SESSION_QUEUE);
                 sessions.insert(key, tx);
-                tokio::spawn(udp_session(key, msg.data, session_rx, shared.device.clone(), ctx.clone(), done_tx.clone()));
+                tokio::spawn(udp_session(
+                    key,
+                    msg.data,
+                    session_rx,
+                    shared.device.clone(),
+                    shared.tun_mtu,
+                    ctx.clone(),
+                    done_tx.clone(),
+                ));
             }
         }
     }
@@ -416,6 +427,7 @@ async fn udp_session(
     first: Vec<u8>,
     mut rx: mpsc::Receiver<Vec<u8>>,
     device: Arc<dyn Device>,
+    tun_mtu: usize,
     ctx: Arc<Context>,
     done: mpsc::UnboundedSender<UdpKey>,
 ) {
@@ -433,17 +445,18 @@ async fn udp_session(
         UdpOpen::Dns => {
             // Запросы с одного клиентского порта (например, A + AAAA + HTTPS от Chrome)
             // обрабатываются параллельно, чтобы медленный ответ не задерживал остальные.
+            let is_v6 = src.is_ipv6();
             let mut q_meta = meta.clone_for_dns();
             let (d, c) = (device.clone(), ctx.clone());
             tokio::spawn(async move {
-                let reply = c.dns.handle_query(&first, &mut q_meta).await;
+                let reply = c.dns.handle_udp_query(&first, &mut q_meta, tun_mtu, is_v6).await;
                 send_udp(&d, dst, src, &reply);
             });
             while let Ok(Some(query)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
                 let mut q_meta = meta.clone_for_dns();
                 let (d, c) = (device.clone(), ctx.clone());
                 tokio::spawn(async move {
-                    let reply = c.dns.handle_query(&query, &mut q_meta).await;
+                    let reply = c.dns.handle_udp_query(&query, &mut q_meta, tun_mtu, is_v6).await;
                     send_udp(&d, dst, src, &reply);
                 });
             }
@@ -608,6 +621,7 @@ mod tests {
             v6: None,
             listen_v4: 40000,
             listen_v6: 0,
+            tun_mtu: 9000,
             clock: Arc::new(AtomicU64::new(0)),
             udp: mpsc::channel(1).0,
             metrics: Arc::new(NetMetrics::default()),

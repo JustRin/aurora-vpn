@@ -25,11 +25,27 @@ use crate::config::{DnsOpts, DnsServerOpts};
 use crate::router::{DnsAction, DnsRules, Meta};
 
 const QTYPE_A: u16 = 1;
+const QTYPE_NS: u16 = 2;
+const QTYPE_CNAME: u16 = 5;
 const QTYPE_SOA: u16 = 6;
+const QTYPE_PTR: u16 = 12;
+const QTYPE_MX: u16 = 15;
 const QTYPE_AAAA: u16 = 28;
+const QTYPE_OPT: u16 = 41;
+const QTYPE_SVCB: u16 = 64;
+const QTYPE_HTTPS: u16 = 65;
+const SVC_PARAM_MANDATORY: u16 = 0;
+const SVC_PARAM_IPV6HINT: u16 = 6;
+const LEGACY_UDP_SIZE: usize = 512;
+const EDNS_SAFE_UDP_SIZE: usize = 1232;
+const UDP_RECV_BUF: usize = 8192;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
-const MUX_REUSE_TIMEOUT: Duration = Duration::from_millis(1500);
+const MUX_REUSE_TIMEOUT: Duration = Duration::from_millis(2500);
+const MUX_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(2500);
 const MUX_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const MUX_CHANNEL_CAP: usize = 512;
+const MUX_MAX_INFLIGHT: usize = 512;
+const MUX_BATCH_EXTRA: usize = 127;
 const HTTPS_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const HTTPS_POOL_MAX: usize = 8;
 const CACHE_MAX: usize = 4096;
@@ -125,10 +141,401 @@ fn skip_name(packet: &[u8], mut i: usize) -> Option<usize> {
             return Some(i + 1);
         }
         if len & 0xc0 == 0xc0 {
+            packet.get(i + 1)?;
             return Some(i + 2);
+        }
+        if len & 0xc0 != 0 {
+            return None;
         }
         i += 1 + usize::from(len);
     }
+}
+
+fn u16_be(packet: &[u8], i: usize) -> Option<u16> {
+    Some(u16::from_be_bytes([*packet.get(i)?, *packet.get(i + 1)?]))
+}
+
+/// Позиция поля TYPE записи EDNS0 OPT (41) и запрошенный размер UDP-ответа.
+fn find_edns_opt(packet: &[u8]) -> Option<(usize, u16)> {
+    if packet.len() < 12 {
+        return None;
+    }
+    let qd = u16_be(packet, 4)?;
+    let an = u16_be(packet, 6)?;
+    let ns = u16_be(packet, 8)?;
+    let ar = u16_be(packet, 10)?;
+    if ar == 0 {
+        return None;
+    }
+    let mut i = 12;
+    for _ in 0..qd {
+        i = skip_name(packet, i)? + 4;
+    }
+    for _ in 0..(usize::from(an) + usize::from(ns)) {
+        i = skip_name(packet, i)?;
+        let len = usize::from(u16_be(packet, i + 8)?);
+        i = i.checked_add(10 + len)?;
+        if i > packet.len() {
+            return None;
+        }
+    }
+    for _ in 0..ar {
+        let opt_pos = skip_name(packet, i)?;
+        let kind = u16_be(packet, opt_pos)?;
+        let class = u16_be(packet, opt_pos + 2)?;
+        let len = usize::from(u16_be(packet, opt_pos + 8)?);
+        let next = opt_pos.checked_add(10 + len)?;
+        if next > packet.len() {
+            return None;
+        }
+        if kind == QTYPE_OPT {
+            return Some((opt_pos, class));
+        }
+        i = next;
+    }
+    None
+}
+
+/// Максимальный размер UDP-ответа DNS для клиентского запроса:
+/// 512 Б без OPT, либо `min(max(client_opt, 512), tun_mtu - ip_udp_hdr, 1232)`.
+pub fn udp_response_limit(query: &[u8], tun_mtu: usize, is_ipv6: bool) -> usize {
+    let overhead = if is_ipv6 { 48 } else { 28 };
+    let mtu_budget = if tun_mtu > overhead { tun_mtu - overhead } else { EDNS_SAFE_UDP_SIZE };
+    match find_edns_opt(query) {
+        None => LEGACY_UDP_SIZE.min(mtu_budget),
+        Some((_, advertised)) => usize::from(advertised).max(LEGACY_UDP_SIZE).min(mtu_budget).min(EDNS_SAFE_UDP_SIZE),
+    }
+}
+
+/// Ограничить EDNS0 UDP size в исходящем UDP-запросе, чтобы upstream вернул
+/// `TC=1` вместо фрагментированной датаграммы или `WSAEMSGSIZE`.
+fn clamp_query_edns_udp_size(query: &[u8], max_size: usize) -> Option<Vec<u8>> {
+    let (opt_pos, advertised) = find_edns_opt(query)?;
+    if usize::from(advertised) <= max_size {
+        return None;
+    }
+    let mut copy = query.to_vec();
+    let clamped = (max_size.min(usize::from(u16::MAX)) as u16).to_be_bytes();
+    copy[opt_pos + 2..opt_pos + 4].copy_from_slice(&clamped);
+    Some(copy)
+}
+
+/// Усечь DNS-ответ до `max_udp` по границам секций (RFC 2181 §9) и выставить `TC=1`,
+/// чтобы клиент повторил запрос по TCP/53 без повреждения RRset и указателей сжатия.
+fn truncate_for_udp(query: &[u8], reply: Vec<u8>, max_udp: usize) -> Vec<u8> {
+    if reply.len() <= max_udp || reply.len() < 12 {
+        return reply;
+    }
+    let (Some(qd), Some(an), Some(ns)) = (u16_be(&reply, 4), u16_be(&reply, 6), u16_be(&reply, 8)) else {
+        return reply;
+    };
+    let mut i = 12;
+    for _ in 0..qd {
+        let Some(next) = skip_name(&reply, i).and_then(|p| p.checked_add(4)) else {
+            return reply;
+        };
+        if next > reply.len() {
+            return reply;
+        }
+        i = next;
+    }
+    let question_end = i;
+
+    let mut answer_end = Some(question_end);
+    for _ in 0..an {
+        let next = answer_end
+            .and_then(|pos| skip_name(&reply, pos))
+            .and_then(|p| u16_be(&reply, p + 8).map(|l| p.checked_add(10 + usize::from(l))))
+            .flatten();
+        match next {
+            Some(end) if end <= reply.len() => answer_end = Some(end),
+            _ => {
+                answer_end = None;
+                break;
+            }
+        }
+    }
+
+    let mut authority_end = answer_end;
+    for _ in 0..ns {
+        let next = authority_end
+            .and_then(|pos| skip_name(&reply, pos))
+            .and_then(|p| u16_be(&reply, p + 8).map(|l| p.checked_add(10 + usize::from(l))))
+            .flatten();
+        match next {
+            Some(end) if end <= reply.len() => authority_end = Some(end),
+            _ => {
+                authority_end = None;
+                break;
+            }
+        }
+    }
+
+    let (cut, keep_an, keep_ns) = match (answer_end, authority_end) {
+        (Some(_), Some(auth)) if auth <= max_udp => (auth, an, ns),
+        (Some(ans), _) if ans <= max_udp => (ans, an, 0),
+        _ => (question_end, 0, 0),
+    };
+
+    let mut out = reply[..cut].to_vec();
+    out[2] |= 0x02; // TC=1
+    out[6..8].copy_from_slice(&keep_an.to_be_bytes());
+    out[8..10].copy_from_slice(&keep_ns.to_be_bytes());
+    out[10..12].copy_from_slice(&[0, 0]);
+    if find_edns_opt(query).is_some() && out.len() + 11 <= max_udp {
+        let opt_size = max_udp.min(usize::from(u16::MAX)) as u16;
+        out.extend_from_slice(&[0, 0, 41]);
+        out.extend_from_slice(&opt_size.to_be_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        out[10..12].copy_from_slice(&[0, 1]);
+    }
+    out
+}
+
+/// Убрать `ipv6hint` (SvcParam key 6) из RDATA записи `SVCB`/`HTTPS` (RFC 9460),
+/// а также вычистить ссылку на key 6 из `mandatory` (key 0). Возвращает `None`,
+/// если менять нечего или RDATA имеет неожиданный формат.
+fn rewrite_svcb_rdata(rdata: &[u8]) -> Option<Vec<u8>> {
+    if rdata.len() < 3 {
+        return None;
+    }
+    let priority = u16_be(rdata, 0)?;
+    if priority == 0 {
+        return None; // AliasMode: SvcParams отсутствуют.
+    }
+    let mut i = 2;
+    loop {
+        let len = *rdata.get(i)?;
+        i += 1;
+        if len == 0 {
+            break;
+        }
+        if len & 0xc0 != 0 {
+            return None; // По RFC 9460 §2.2 TargetName не сжимается.
+        }
+        i = i.checked_add(usize::from(len))?;
+    }
+    let params_start = i;
+    if params_start > rdata.len() {
+        return None;
+    }
+    let mut changed = false;
+    let mut out = Vec::with_capacity(rdata.len());
+    out.extend_from_slice(&rdata[..params_start]);
+    while i < rdata.len() {
+        let key = u16_be(rdata, i)?;
+        let vlen = usize::from(u16_be(rdata, i + 2)?);
+        let val_start = i + 4;
+        let val_end = val_start.checked_add(vlen)?;
+        let val = rdata.get(val_start..val_end)?;
+        if key == SVC_PARAM_IPV6HINT {
+            changed = true;
+        } else if key == SVC_PARAM_MANDATORY {
+            if vlen % 2 != 0 {
+                return None;
+            }
+            let mut kept = Vec::with_capacity(vlen);
+            let mut removed = false;
+            for pair in val.chunks_exact(2) {
+                if u16::from_be_bytes([pair[0], pair[1]]) == SVC_PARAM_IPV6HINT {
+                    removed = true;
+                } else {
+                    kept.extend_from_slice(pair);
+                }
+            }
+            if removed {
+                changed = true;
+            }
+            if !kept.is_empty() {
+                out.extend_from_slice(&key.to_be_bytes());
+                out.extend_from_slice(&(kept.len() as u16).to_be_bytes());
+                out.extend_from_slice(&kept);
+            }
+        } else {
+            out.extend_from_slice(&rdata[i..val_end]);
+        }
+        i = val_end;
+    }
+    changed.then_some(out)
+}
+
+fn decompress_name_into(packet: &[u8], start: usize, out: &mut Vec<u8>) -> Option<()> {
+    let mut i = start;
+    let mut written = 0usize;
+    let mut jumps = 0u8;
+    loop {
+        let len = *packet.get(i)?;
+        if len == 0 {
+            out.push(0);
+            return Some(());
+        }
+        if len & 0xc0 == 0xc0 {
+            jumps = jumps.checked_add(1)?;
+            if jumps > 16 {
+                return None;
+            }
+            let ptr = (usize::from(len & 0x3f) << 8) | usize::from(*packet.get(i + 1)?);
+            if ptr >= packet.len() {
+                return None;
+            }
+            i = ptr;
+            continue;
+        }
+        if len & 0xc0 != 0 {
+            return None;
+        }
+        let next = i + 1 + usize::from(len);
+        let label = packet.get(i..next)?;
+        written += label.len();
+        if written > 255 {
+            return None;
+        }
+        out.extend_from_slice(label);
+        i = next;
+    }
+}
+
+/// Копирует имя, оставляя неизменными указатели сжатия на смещения `< first_shift`
+/// и распаковывая указатели на смещения, которые могли сдвинуться.
+fn copy_name_preserving_before(packet: &[u8], start: usize, first_shift: usize, out: &mut Vec<u8>) -> Option<usize> {
+    let mut i = start;
+    loop {
+        let len = *packet.get(i)?;
+        if len == 0 {
+            out.push(0);
+            return Some(i + 1);
+        }
+        if len & 0xc0 == 0xc0 {
+            let b1 = *packet.get(i + 1)?;
+            let ptr = (usize::from(len & 0x3f) << 8) | usize::from(b1);
+            if ptr < first_shift {
+                out.push(len);
+                out.push(b1);
+            } else {
+                decompress_name_into(packet, ptr, out)?;
+            }
+            return Some(i + 2);
+        }
+        if len & 0xc0 != 0 {
+            return None;
+        }
+        let next = i + 1 + usize::from(len);
+        out.extend_from_slice(packet.get(i..next)?);
+        i = next;
+    }
+}
+
+fn rewrite_rr_rdata_with_names(
+    packet: &[u8],
+    kind: u16,
+    rdata_start: usize,
+    rdata_end: usize,
+    first_shift: usize,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    let len_pos = out.len();
+    out.extend_from_slice(&[0, 0]);
+    let body_start = out.len();
+    match kind {
+        QTYPE_NS | QTYPE_CNAME | QTYPE_PTR => {
+            let end = copy_name_preserving_before(packet, rdata_start, first_shift, out)?;
+            if end != rdata_end {
+                return None;
+            }
+        }
+        QTYPE_MX => {
+            let pref = packet.get(rdata_start..rdata_start + 2)?;
+            out.extend_from_slice(pref);
+            let end = copy_name_preserving_before(packet, rdata_start + 2, first_shift, out)?;
+            if end != rdata_end {
+                return None;
+            }
+        }
+        QTYPE_SOA => {
+            let after_mname = copy_name_preserving_before(packet, rdata_start, first_shift, out)?;
+            let after_rname = copy_name_preserving_before(packet, after_mname, first_shift, out)?;
+            let tail = packet.get(after_rname..after_rname + 20)?;
+            if after_rname + 20 != rdata_end {
+                return None;
+            }
+            out.extend_from_slice(tail);
+        }
+        _ => out.extend_from_slice(packet.get(rdata_start..rdata_end)?),
+    }
+    let new_len = u16::try_from(out.len() - body_start).ok()?;
+    out[len_pos..len_pos + 2].copy_from_slice(&new_len.to_be_bytes());
+    Some(())
+}
+
+/// Вычистить `ipv6hint` (SvcParam key 6) из всех `HTTPS (65)` и `SVCB (64)` записей ответа,
+/// сохраняя валидность указателей сжатия во всём пакете.
+fn strip_ipv6hint(packet: &[u8]) -> Vec<u8> {
+    let Some(parsed) = (|| -> Option<Vec<u8>> {
+        if packet.len() < 12 {
+            return None;
+        }
+        let qd = u16_be(packet, 4)?;
+        let an = usize::from(u16_be(packet, 6)?);
+        let ns = usize::from(u16_be(packet, 8)?);
+        let ar = usize::from(u16_be(packet, 10)?);
+        let mut i = 12;
+        for _ in 0..qd {
+            i = skip_name(packet, i)? + 4;
+        }
+        let question_end = i;
+        let total = an + ns + ar;
+
+        // Быстрый проход: есть ли вообще запись, которую нужно переписать.
+        let mut first_shift: Option<usize> = None;
+        let mut scan = question_end;
+        for idx in 0..total {
+            let rr_meta = skip_name(packet, scan)?;
+            let kind = u16_be(packet, rr_meta)?;
+            let rdlen = usize::from(u16_be(packet, rr_meta + 8)?);
+            let rdata_start = rr_meta + 10;
+            let rdata_end = rdata_start.checked_add(rdlen)?;
+            let rdata = packet.get(rdata_start..rdata_end)?;
+            let in_authority = idx >= an && idx < an + ns;
+            if !in_authority && matches!(kind, QTYPE_SVCB | QTYPE_HTTPS) && rewrite_svcb_rdata(rdata).is_some() {
+                first_shift = Some(rdata_end);
+                break;
+            }
+            scan = rdata_end;
+        }
+        let Some(first_shift) = first_shift else {
+            return None;
+        };
+
+        let mut out = Vec::with_capacity(packet.len());
+        out.extend_from_slice(&packet[..question_end]);
+        let mut pos = question_end;
+        for idx in 0..total {
+            let rr_meta = copy_name_preserving_before(packet, pos, first_shift, &mut out)?;
+            let kind = u16_be(packet, rr_meta)?;
+            let rdlen = usize::from(u16_be(packet, rr_meta + 8)?);
+            let rdata_start = rr_meta + 10;
+            let rdata_end = rdata_start.checked_add(rdlen)?;
+            let rdata = packet.get(rdata_start..rdata_end)?;
+            out.extend_from_slice(packet.get(rr_meta..rr_meta + 8)?);
+            let in_authority = idx >= an && idx < an + ns;
+            if !in_authority && matches!(kind, QTYPE_SVCB | QTYPE_HTTPS) {
+                if let Some(new_rdata) = rewrite_svcb_rdata(rdata) {
+                    let new_len = u16::try_from(new_rdata.len()).ok()?;
+                    out.extend_from_slice(&new_len.to_be_bytes());
+                    out.extend_from_slice(&new_rdata);
+                } else {
+                    out.extend_from_slice(packet.get(rr_meta + 8..rdata_end)?);
+                }
+            } else {
+                rewrite_rr_rdata_with_names(packet, kind, rdata_start, rdata_end, first_shift, &mut out)?;
+            }
+            pos = rdata_end;
+        }
+        (out.len() <= usize::from(u16::MAX)).then_some(out)
+    })() else {
+        return packet.to_vec();
+    };
+    parsed
 }
 
 /// Адреса и наименьший TTL из ответа.
@@ -330,17 +737,20 @@ struct MuxReq {
 struct MuxClient {
     tx: mpsc::Sender<MuxReq>,
     alive: Arc<AtomicBool>,
+    close: Arc<tokio::sync::Notify>,
     gen: (u64, u64),
 }
 
 impl MuxClient {
     fn spawn(stream: BoxStream, gen: (u64, u64)) -> Arc<Self> {
         let (mut read, mut write) = tokio::io::split(stream);
-        let (tx, mut rx) = mpsc::channel::<MuxReq>(256);
+        let (tx, mut rx) = mpsc::channel::<MuxReq>(MUX_CHANNEL_CAP);
         let alive = Arc::new(AtomicBool::new(true));
+        let close = Arc::new(tokio::sync::Notify::new());
         let pending: Arc<Mutex<HashMap<u16, oneshot::Sender<io::Result<Vec<u8>>>>>> = Default::default();
 
         let alive_r = alive.clone();
+        let close_r = close.clone();
         let pending_r = pending.clone();
         let reader = tokio::spawn(async move {
             let err = loop {
@@ -361,6 +771,7 @@ impl MuxClient {
                 }
             };
             alive_r.store(false, Ordering::Release);
+            close_r.notify_waiters();
             let msg = err.to_string();
             for (_, waiter) in pending_r.lock().drain() {
                 let _ = waiter.send(Err(other(msg.clone())));
@@ -368,6 +779,7 @@ impl MuxClient {
         });
 
         let alive_w = alive.clone();
+        let close_w = close.clone();
         let pending_w = pending;
         tokio::spawn(async move {
             let mut next_id: u16 = 1;
@@ -378,8 +790,14 @@ impl MuxClient {
                     return;
                 }
                 let mut map = pending_w.lock();
+                if map.len() >= MUX_MAX_INFLIGHT {
+                    drop(map);
+                    let _ = req.reply.send(Err(other("dns: очередь переполнена")));
+                    return;
+                }
                 let mut wire_id = None;
-                for _ in 0..64 {
+                // При `map.len() < MUX_MAX_INFLIGHT` обход `MUX_MAX_INFLIGHT + 1` ID гарантированно находит свободный.
+                for _ in 0..=MUX_MAX_INFLIGHT {
                     let id = next_id;
                     next_id = next_id.wrapping_add(1).max(1);
                     if !map.contains_key(&id) {
@@ -401,14 +819,17 @@ impl MuxClient {
             };
 
             loop {
-                let first = match tokio::time::timeout(MUX_IDLE_TIMEOUT, rx.recv()).await {
-                    Ok(Some(req)) => req,
-                    Ok(None) => break,
-                    Err(_) => {
-                        if pending_w.lock().is_empty() {
-                            break;
+                let first = tokio::select! {
+                    _ = close_w.notified() => break,
+                    res = tokio::time::timeout(MUX_IDLE_TIMEOUT, rx.recv()) => match res {
+                        Ok(Some(req)) => req,
+                        Ok(None) => break,
+                        Err(_) => {
+                            if pending_w.lock().is_empty() {
+                                break;
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 };
                 if !alive_w.load(Ordering::Acquire) {
@@ -418,7 +839,7 @@ impl MuxClient {
                 batch.clear();
                 queue_one(first, &mut batch);
                 // Сразу подхватываем уже ждущие в канале запросы — уходят одной записью.
-                for _ in 0..31 {
+                for _ in 0..MUX_BATCH_EXTRA {
                     match rx.try_recv() {
                         Ok(req) => queue_one(req, &mut batch),
                         Err(_) => break,
@@ -437,7 +858,7 @@ impl MuxClient {
             }
         });
 
-        Arc::new(Self { tx, alive, gen })
+        Arc::new(Self { tx, alive, close, gen })
     }
 
     fn usable(&self, gen: (u64, u64)) -> bool {
@@ -446,6 +867,7 @@ impl MuxClient {
 
     fn kill(&self) {
         self.alive.store(false, Ordering::Release);
+        self.close.notify_waiters();
     }
 
     async fn query(&self, query: &[u8]) -> io::Result<Vec<u8>> {
@@ -483,6 +905,43 @@ struct Server {
     cache: Mutex<HashMap<(String, u16), (Vec<u8>, Instant, u64)>>,
     /// Одинаковые запросы в полёте (singleflight).
     inflight: Mutex<HashMap<(String, u16), Arc<InflightTx>>>,
+}
+
+impl Server {
+    fn clear_mux(&self, mux: &Arc<MuxClient>) {
+        let mut slot = self.mux.lock();
+        if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, mux)) {
+            *slot = None;
+        }
+    }
+}
+
+fn is_retryable_dns_err(e: &io::Error) -> bool {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::TimedOut
+    ) {
+        return true;
+    }
+    let msg = e.to_string();
+    msg.contains("соединение закрыто") || msg.contains("ответ обрезан") || msg.contains("таймаут")
+}
+
+fn is_msg_too_big(e: &io::Error) -> bool {
+    #[cfg(windows)]
+    if e.raw_os_error() == Some(10040) {
+        return true;
+    }
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(libc::EMSGSIZE) {
+        return true;
+    }
+    let _ = e;
+    false
 }
 
 fn current_gen(has_detour: bool) -> (u64, u64) {
@@ -649,11 +1108,37 @@ impl Dns {
         }
 
         match self.exchange_cached(server, query, &name, qtype).await {
-            Ok(reply) => reply,
+            Ok(reply) => {
+                if self.ipv4_only && matches!(qtype, QTYPE_HTTPS | QTYPE_SVCB) {
+                    strip_ipv6hint(&reply)
+                } else {
+                    reply
+                }
+            }
             Err(e) => {
                 crate::debug!("dns", "{name}: {} — {e}", server.tag);
                 empty_reply(query, question_end, 2)
             }
+        }
+    }
+
+    /// Ответ на перехваченный UDP-запрос: соблюдает клиентский лимит EDNS0 / 512 Б и `tun_mtu`,
+    /// при превышении усекает ответ по границам секций и ставит `TC=1`.
+    pub async fn handle_udp_query(&self, query: &[u8], meta: &mut Meta, tun_mtu: usize, is_ipv6: bool) -> Vec<u8> {
+        let reply = self.handle_query(query, meta).await;
+        let limit = udp_response_limit(query, tun_mtu, is_ipv6);
+        truncate_for_udp(query, reply, limit)
+    }
+
+    /// Немедленно закрыть все открытые мультиплексированные и пулированные соединения
+    /// и очистить кэш при смене сети или выходе из сна.
+    pub fn reset_pools(&self) {
+        for server in self.servers.values() {
+            if let Some(mux) = server.mux.lock().take() {
+                mux.kill();
+            }
+            server.https_pool.lock().clear();
+            server.cache.lock().clear();
         }
     }
 
@@ -872,30 +1357,41 @@ impl Dns {
         let gen = current_gen(detour.is_some());
         let existing = server.mux.lock().as_ref().filter(|m| m.usable(gen)).cloned();
         if let Some(mux) = existing {
-            // Застарелое соединение, тихо сброшенное сервером, не должно сжигать весь
-            // 5-секундный таймаут: короткий предел и немедленный перезвон.
+            // Застарелое соединение, тихо сброшенное сервером после простоя или смены сети,
+            // закрываем и сразу повторяем запрос на новом.
             if let Ok(Ok(reply)) = tokio::time::timeout(MUX_REUSE_TIMEOUT, mux.query(query)).await {
                 return Ok(reply);
             }
             mux.kill();
-            let mut slot = server.mux.lock();
-            if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &mux)) {
-                *slot = None;
-            }
+            server.clear_mux(&mux);
         }
 
-        let mux = self.open_mux(server, target, sni, detour).await?;
-        match mux.query(query).await {
-            Ok(reply) => Ok(reply),
-            Err(e) => {
-                mux.kill();
-                let mut slot = server.mux.lock();
-                if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &mux)) {
-                    *slot = None;
+        for attempt in 0..2 {
+            let mux = self.open_mux(server, target, sni, detour).await?;
+            match tokio::time::timeout(MUX_ATTEMPT_TIMEOUT, mux.query(query)).await {
+                Ok(Ok(reply)) => return Ok(reply),
+                Ok(Err(e)) => {
+                    let retryable = is_retryable_dns_err(&e);
+                    if retryable {
+                        mux.kill();
+                        server.clear_mux(&mux);
+                    }
+                    if attempt == 0 && retryable {
+                        continue;
+                    }
+                    return Err(e);
                 }
-                Err(e)
+                Err(_) => {
+                    mux.kill();
+                    server.clear_mux(&mux);
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(other("dns: таймаут"));
+                }
             }
         }
+        Err(other("dns: соединение закрыто"))
     }
 
     async fn exchange_https(
@@ -929,7 +1425,6 @@ impl Dns {
             }
         }
 
-        let stream = self.open(target, detour).await?;
         let cfg = crate::tls::TlsConfig {
             sni: sni.to_string(),
             alpn: vec!["http/1.1".to_string()],
@@ -938,15 +1433,38 @@ impl Dns {
             reality: None,
             pq_advertise: false,
         };
-        let mut stream: BoxStream = Box::new(crate::tls::handshake(stream, &cfg).await?);
-        let (body, keep_alive) = https_roundtrip(&mut stream, sni, path, query).await?;
-        if keep_alive {
-            let mut pool = server.https_pool.lock();
-            if pool.len() < HTTPS_POOL_MAX {
-                pool.push(HttpsConn { stream, used_at: Instant::now(), gen });
+        for attempt in 0..2 {
+            let open_res = async {
+                let stream = self.open(target, detour).await?;
+                let mut tls: BoxStream = Box::new(crate::tls::handshake(stream, &cfg).await?);
+                let res = https_roundtrip(&mut tls, sni, path, query).await?;
+                Ok::<_, io::Error>((tls, res))
+            };
+            match tokio::time::timeout(MUX_ATTEMPT_TIMEOUT, open_res).await {
+                Ok(Ok((stream, (body, keep_alive)))) => {
+                    if keep_alive {
+                        let mut pool = server.https_pool.lock();
+                        if pool.len() < HTTPS_POOL_MAX {
+                            pool.push(HttpsConn { stream, used_at: Instant::now(), gen });
+                        }
+                    }
+                    return Ok(body);
+                }
+                Ok(Err(e)) => {
+                    if attempt == 0 && is_retryable_dns_err(&e) {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(_) => {
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(other("doh: таймаут"));
+                }
             }
         }
-        Ok(body)
+        Err(other("doh: соединение закрыто"))
     }
 }
 
@@ -1065,20 +1583,23 @@ async fn tcp_roundtrip(stream: &mut BoxStream, frame: &[u8]) -> io::Result<Vec<u
 async fn exchange_udp(addr: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
     let socket = udp_socket(addr.is_ipv6())?;
     socket.connect(addr).await?;
-    let mut buf = vec![0u8; 4096];
+    let clamped = clamp_query_edns_udp_size(query, EDNS_SAFE_UDP_SIZE);
+    let send_buf = clamped.as_deref().unwrap_or(query);
+    let mut buf = vec![0u8; UDP_RECV_BUF];
     // Быстрый первый повтор (800 мс), второй — запасной (1500 мс): потерянный
     // UDP-пакет не должен подвешивать открытие страницы на полторы секунды.
     for wait in [Duration::from_millis(800), Duration::from_millis(1500)] {
-        socket.send(query).await?;
+        socket.send(send_buf).await?;
         match tokio::time::timeout(wait, socket.recv(&mut buf)).await {
             Ok(Ok(n)) => {
                 buf.truncate(n);
-                // Обрезанный ответ (TC): добираем по TCP.
+                // Обрезанный ответ (TC): добираем по TCP с исходным запросом.
                 if buf.get(2).is_some_and(|f| f & 0x02 != 0) {
                     return exchange_tcp_once(addr, query).await;
                 }
                 return Ok(buf);
             }
+            Ok(Err(e)) if is_msg_too_big(&e) => return exchange_tcp_once(addr, query).await,
             Ok(Err(e)) => return Err(e),
             Err(_) => continue,
         }
@@ -1236,5 +1757,188 @@ mod tests {
         // После смены сети (Wi-Fi ↔ LTE) старая запись кэша считается протухшей.
         crate::common::bump_network_generation();
         assert!(!server.cache.lock().get(&("example.com".into(), QTYPE_A)).is_some_and(|(_, _, g)| *g == network_generation()));
+    }
+
+    fn query_with_edns(name: &str, qtype: u16, id: u16, udp_size: u16) -> Vec<u8> {
+        let mut q = encode_query(name, qtype, id);
+        q[11] = 1; // ARCOUNT = 1
+        q.extend_from_slice(&[0, 0, 41]);
+        q.extend_from_slice(&udp_size.to_be_bytes());
+        q.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        q
+    }
+
+    #[test]
+    fn edns_udp_limits_and_tc_truncation() {
+        let plain = encode_query("cloudflare.com", 16, 1);
+        let edns512 = query_with_edns("cloudflare.com", 16, 1, 512);
+        let edns1232 = query_with_edns("cloudflare.com", 16, 1, 1232);
+        let edns4096 = query_with_edns("cloudflare.com", 16, 1, 4096);
+
+        assert_eq!(udp_response_limit(&plain, 9000, false), 512);
+        assert_eq!(udp_response_limit(&edns512, 9000, false), 512);
+        assert_eq!(udp_response_limit(&edns1232, 9000, false), 1232);
+        assert_eq!(udp_response_limit(&edns4096, 9000, false), 1232);
+        assert_eq!(udp_response_limit(&edns1232, 1280, true), 1232);
+        assert_eq!(udp_response_limit(&edns1232, 1200, false), 1172);
+        assert!(clamp_query_edns_udp_size(&edns1232, EDNS_SAFE_UDP_SIZE).is_none());
+        let clamped = clamp_query_edns_udp_size(&edns4096, EDNS_SAFE_UDP_SIZE).unwrap();
+        assert_eq!(find_edns_opt(&clamped).unwrap().1, 1232);
+
+        // Собираем крупный TXT-ответ (>2500 Б).
+        let (_, _, end) = parse_question(&plain).unwrap();
+        let mut big = empty_reply(&plain, end, 0);
+        big[7] = 12;
+        for _ in 0..12 {
+            big.extend_from_slice(&[0xc0, 0x0c, 0, 16, 0, 1]);
+            big.extend_from_slice(&60u32.to_be_bytes());
+            big.extend_from_slice(&201u16.to_be_bytes());
+            big.push(200);
+            big.extend_from_slice(&[b'a'; 200]);
+        }
+        assert!(big.len() > 2400);
+
+        let r512 = truncate_for_udp(&plain, big.clone(), 512);
+        assert!(r512.len() <= 512);
+        assert_ne!(r512[2] & 0x02, 0, "TC=1 обязателен");
+        assert_eq!(u16_be(&r512, 6), Some(0));
+        assert_eq!(u16_be(&r512, 10), Some(0));
+
+        let r1232 = truncate_for_udp(&edns1232, big, 1232);
+        assert!(r1232.len() <= 1232);
+        assert_ne!(r1232[2] & 0x02, 0, "TC=1 обязателен");
+        assert_eq!(u16_be(&r1232, 6), Some(0));
+        assert_eq!(find_edns_opt(&r1232).unwrap().1, 1232);
+    }
+
+    #[test]
+    fn strip_ipv6hint_removes_key6_and_mandatory_ref_keeping_other_params() {
+        let q = encode_query("cloudflare.com", QTYPE_HTTPS, 9);
+        let (_, _, end) = parse_question(&q).unwrap();
+
+        let mut rdata = Vec::new();
+        rdata.extend_from_slice(&1u16.to_be_bytes()); // priority=1 (ServiceMode)
+        rdata.push(0); // TargetName = "."
+        // mandatory (0): alpn (1) + ipv6hint (6)
+        rdata.extend_from_slice(&[0, 0, 0, 4, 0, 1, 0, 6]);
+        // alpn (1): "h3"
+        rdata.extend_from_slice(&[0, 1, 0, 3, 2, b'h', b'3']);
+        // ipv4hint (4): 1.1.1.1
+        rdata.extend_from_slice(&[0, 4, 0, 4, 1, 1, 1, 1]);
+        // ipv6hint (6): 2606:4700:4700::1111
+        let v6: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        rdata.extend_from_slice(&[0, 6, 0, 16]);
+        rdata.extend_from_slice(&v6.octets());
+
+        let mut reply = empty_reply(&q, end, 0);
+        reply[7] = 1;
+        reply.extend_from_slice(&[0xc0, 0x0c]);
+        reply.extend_from_slice(&QTYPE_HTTPS.to_be_bytes());
+        reply.extend_from_slice(&[0, 1]);
+        reply.extend_from_slice(&120u32.to_be_bytes());
+        reply.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        reply.extend_from_slice(&rdata);
+
+        // Вторая запись (CNAME) с указателем на смещение после урезанной RDATA.
+        reply[7] = 2;
+        reply.extend_from_slice(&[0xc0, 0x0c]);
+        reply.extend_from_slice(&QTYPE_CNAME.to_be_bytes());
+        reply.extend_from_slice(&[0, 1]);
+        reply.extend_from_slice(&120u32.to_be_bytes());
+        reply.extend_from_slice(&[0, 2, 0xc0, 0x0c]);
+
+        let stripped = strip_ipv6hint(&reply);
+        assert!(stripped.len() < reply.len());
+        let rr_meta = skip_name(&stripped, end).unwrap();
+        let new_rdlen = usize::from(u16_be(&stripped, rr_meta + 8).unwrap());
+        let new_rdata = &stripped[rr_meta + 10..rr_meta + 10 + new_rdlen];
+
+        // Проверяем SvcParams: ipv6hint исчез, alpn=h3 и ipv4hint=1.1.1.1 остались,
+        // а mandatory больше не ссылается на key 6.
+        let mut i = 3; // priority (2) + "." (1)
+        let mut keys = Vec::new();
+        while i < new_rdata.len() {
+            let key = u16_be(new_rdata, i).unwrap();
+            let vlen = usize::from(u16_be(new_rdata, i + 2).unwrap());
+            let val = &new_rdata[i + 4..i + 4 + vlen];
+            keys.push((key, val));
+            i += 4 + vlen;
+        }
+        assert!(keys.iter().all(|(k, _)| *k != SVC_PARAM_IPV6HINT));
+        assert!(keys.iter().any(|(k, v)| *k == SVC_PARAM_MANDATORY && *v == [0, 1]));
+        assert!(keys.iter().any(|(k, v)| *k == 1 && *v == [2, b'h', b'3']));
+        assert!(keys.iter().any(|(k, v)| *k == 4 && *v == [1, 1, 1, 1]));
+    }
+
+    #[tokio::test]
+    async fn mux_retries_once_on_dropped_connection_and_handles_100_parallel_queries() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let conns_srv = conns.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let n = conns_srv.fetch_add(1, Ordering::Relaxed);
+                if n == 0 {
+                    // Первое соединение сразу рвётся — имитируем протухший сокет после простоя.
+                    let _ = sock.read_u16().await;
+                    drop(sock);
+                    continue;
+                }
+                tokio::spawn(async move {
+                    loop {
+                        let Ok(len) = sock.read_u16().await else { break };
+                        let mut q = vec![0u8; usize::from(len)];
+                        if sock.read_exact(&mut q).await.is_err() {
+                            break;
+                        }
+                        let Some((_, _, end)) = parse_question(&q) else { break };
+                        let reply = answer_with_ip(&q, end, "203.0.113.7".parse().unwrap(), 60);
+                        let mut frame = Vec::with_capacity(reply.len() + 2);
+                        frame.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+                        frame.extend_from_slice(&reply);
+                        if sock.write_all(&frame).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let opts = DnsOpts {
+            servers: vec![DnsServerOpts {
+                kind: "tcp".into(),
+                tag: "tcp-up".into(),
+                server: addr.ip().to_string(),
+                server_port: addr.port(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rules = DnsRules::new(&[], &HashMap::new(), Arc::new(RwLock::new(String::new())));
+        let dns = Arc::new(Dns::new(&opts, "tcp-up", rules).unwrap());
+
+        // Залп из 100 уникальных параллельных запросов: ни одного таймаута и ни одной «очередь переполнена».
+        let mut tasks = Vec::new();
+        for i in 0..100u16 {
+            let dns = dns.clone();
+            tasks.push(tokio::spawn(async move {
+                let name = format!("cdn-{i}.example");
+                let q = encode_query(&name, QTYPE_A, i);
+                let mut meta = Meta::default();
+                let reply = dns.handle_query(&q, &mut meta).await;
+                (i, reply)
+            }));
+        }
+        for task in tasks {
+            let (i, reply) = task.await.unwrap();
+            assert_eq!(reply[3] & 0x0f, 0, "запрос {i} завершился ошибкой");
+            let (ips, _) = parse_answers(&reply).unwrap();
+            assert_eq!(ips, vec!["203.0.113.7".parse::<IpAddr>().unwrap()]);
+        }
+        assert!(conns.load(Ordering::Relaxed) >= 2, "должен был переподключиться после сброса");
     }
 }

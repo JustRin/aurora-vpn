@@ -151,12 +151,13 @@ pub async fn start(
 
     let session = Arc::new(adapter.start_session(RING_CAPACITY).map_err(|e| format!("сессия Wintun: {e}"))?);
 
+    let mtu = if opts.mtu == 0 { 9000 } else { opts.mtu };
     let addressing = route::Addressing {
         v4: v4.as_ref().map(|p| (p.tun, p.bits)),
         v6: v6.as_ref().map(|p| (p.tun, p.bits)),
         dns_v4: v4.as_ref().map(|p| p.server).unwrap_or(Ipv4Addr::UNSPECIFIED),
         dns_v6: v6.as_ref().map(|p| p.server),
-        mtu: if opts.mtu == 0 { 9000 } else { opts.mtu },
+        mtu,
         auto_route: opts.auto_route,
         exclude: opts.route_exclude_address.clone(),
     };
@@ -198,7 +199,7 @@ pub async fn start(
     let device: Arc<dyn Device> = Arc::new(Wintun { session, metrics: ctx.tracker.metrics.clone() });
     // Адаптер держит и библиотеку, и WFP, и подписки IP Helper: всё живёт, пока жив туннель.
     let platform = Box::new((adapter, filters, net_watcher));
-    super::run(device, v4.as_ref(), v6.as_ref(), ctx, platform).await
+    super::run(device, v4.as_ref(), v6.as_ref(), mtu as usize, ctx, platform).await
 }
 
 /// Сигнал от OS-колбэков IP Helper (`NotifyRouteChange2`, `NotifyUnicastIpAddressChange`):

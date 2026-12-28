@@ -108,7 +108,23 @@ pub struct Settings {
     /// Разовый переезд на Aura: прежний выбор sing-box был значением по
     /// умолчанию, а не решением пользователя. Дальше выбор пользователя не трогаем.
     pub aura_default_applied: bool,
+    /// Разовый переезд `dns_remote` с голого IP `1.1.1.1` на DoH.
+    pub dns_doh_applied: bool,
+    /// Разовый переезд Android `tun_mtu` с десктопного `9000` на `1400`.
+    pub android_mtu_applied: bool,
 }
+
+/// Дефолтный MTU TUN: на Android мобильные сети плохо переносят 9000 (особенно QUIC/UDP).
+pub const DEFAULT_TUN_MTU: u32 = if cfg!(target_os = "android") { 1400 } else { 9000 };
+/// Дефолтный удалённый DNS: DoH по IP SAN `1.1.1.1` без bootstrap и без потерь XUDP.
+pub const DEFAULT_DNS_REMOTE: &str = "https://1.1.1.1/dns-query";
+/// Дефолтный прямой DNS: IP (у `77.88.8.8` сертификат выдан на `common.dot.dns.yandex.net`,
+/// а не на IP; в `aura-engine` для UDP предусмотрен автопереход на TCP/53).
+pub const DEFAULT_DNS_DIRECT: &str = "77.88.8.8";
+const OLD_DNS_REMOTE_UDP: &str = "1.1.1.1";
+const INVALID_DNS_DIRECT_DOH: &str = "https://77.88.8.8/dns-query";
+const ANDROID_DEFAULT_MTU: u32 = 1400;
+const DESKTOP_DEFAULT_MTU: u32 = 9000;
 
 /// Адрес замера задержки. Именно http, не https: после дозвона до узла https
 /// стоит двух кругов до цели (рукопожатие TLS и сам запрос), http — одного, как
@@ -142,14 +158,14 @@ impl Default for Settings {
             allow_lan: false,
 
             tun_stack: TunStack::Mixed,
-            tun_mtu: 9000,
+            tun_mtu: DEFAULT_TUN_MTU,
             strict_route: true,
             ipv6: false,
 
             log_level: "info".into(),
 
-            dns_remote: "1.1.1.1".into(),
-            dns_direct: "77.88.8.8".into(),
+            dns_remote: DEFAULT_DNS_REMOTE.into(),
+            dns_direct: DEFAULT_DNS_DIRECT.into(),
             dns_strategy: "prefer_ipv4".into(),
             fake_ip: false,
 
@@ -177,6 +193,8 @@ impl Default for Settings {
             // false и у нового файла: serde берёт недостающие поля отсюда, и
             // только так переезд сработает для старых файлов без этого поля.
             aura_default_applied: false,
+            dns_doh_applied: false,
+            android_mtu_applied: false,
         }
     }
 }
@@ -217,6 +235,8 @@ impl Settings {
             balancer_tolerance_ms: _,
             auto_select: _,
             aura_default_applied: _,
+            dns_doh_applied: _,
+            android_mtu_applied: _,
             // UI-only: never part of the generated document.
             auto_connect: _,
             start_minimized: _,
@@ -276,7 +296,33 @@ impl Settings {
             self.latency_url = LATENCY_URL.into();
             changed = true;
         }
+        if !self.dns_doh_applied {
+            self.dns_doh_applied = true;
+            if self.dns_remote.trim() == OLD_DNS_REMOTE_UDP {
+                self.dns_remote = DEFAULT_DNS_REMOTE.into();
+            }
+            changed = true;
+        }
+        // Сертификат 77.88.8.8 выдан на common.dot.dns.yandex.net, а не на IP.
+        if self.dns_direct.trim().trim_end_matches('/').eq_ignore_ascii_case(INVALID_DNS_DIRECT_DOH) {
+            self.dns_direct = DEFAULT_DNS_DIRECT.into();
+            changed = true;
+        }
+        if cfg!(target_os = "android") && self.migrate_android_mtu() {
+            changed = true;
+        }
         changed
+    }
+
+    fn migrate_android_mtu(&mut self) -> bool {
+        if self.android_mtu_applied {
+            return false;
+        }
+        self.android_mtu_applied = true;
+        if self.tun_mtu == DESKTOP_DEFAULT_MTU || self.tun_mtu == 0 {
+            self.tun_mtu = ANDROID_DEFAULT_MTU;
+        }
+        true
     }
 }
 
@@ -418,8 +464,50 @@ mod tests {
         assert!(explicit.migrate());
         assert_eq!(explicit.balancer, Balancer::Failover);
 
-        let mut untouched = Settings { aura_default_applied: true, ..Settings::default() };
+        let mut untouched = Settings {
+            aura_default_applied: true,
+            dns_doh_applied: true,
+            android_mtu_applied: cfg!(target_os = "android"),
+            ..Settings::default()
+        };
         assert!(!untouched.migrate());
+    }
+
+    #[test]
+    fn remote_dns_migrates_to_doh_once_and_preserves_custom_values() {
+        let mut old: Settings = serde_json::from_str(r#"{"dnsRemote": "1.1.1.1", "auraDefaultApplied": true}"#).unwrap();
+        assert!(old.migrate());
+        assert_eq!(old.dns_remote, "https://1.1.1.1/dns-query");
+        assert!(old.dns_doh_applied);
+
+        // Повторно не перезаписываем выбор пользователя, даже если он вернул голый IP.
+        old.dns_remote = "1.1.1.1".into();
+        let mut again: Settings = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert!(!again.migrate());
+        assert_eq!(again.dns_remote, "1.1.1.1");
+
+        // Кастомный DNS пользователя остаётся нетронутым.
+        let mut custom: Settings = serde_json::from_str(r#"{"dnsRemote": "9.9.9.9"}"#).unwrap();
+        assert!(custom.migrate());
+        assert_eq!(custom.dns_remote, "9.9.9.9");
+
+        // Невалидный DoH по голому IP Яндекса заменяется на рабочий 77.88.8.8.
+        let mut broken_direct: Settings = serde_json::from_str(
+            r#"{"dnsDirect": "https://77.88.8.8/dns-query", "auraDefaultApplied": true, "dnsDohApplied": true}"#,
+        )
+        .unwrap();
+        assert!(broken_direct.migrate());
+        assert_eq!(broken_direct.dns_direct, "77.88.8.8");
+    }
+
+    #[test]
+    fn android_mtu_migrates_desktop_9000_once() {
+        let mut old = Settings { tun_mtu: 9000, android_mtu_applied: false, ..Settings::default() };
+        assert!(old.migrate_android_mtu());
+        assert_eq!(old.tun_mtu, 1400);
+        old.tun_mtu = 9000;
+        assert!(!old.migrate_android_mtu());
+        assert_eq!(old.tun_mtu, 9000);
     }
 
     #[test]
@@ -428,6 +516,7 @@ mod tests {
         assert!(old.migrate());
         assert_eq!(old.core_engine, CoreEngine::Aura);
         old.core_engine = CoreEngine::SingBox;
+        old.android_mtu_applied = cfg!(target_os = "android");
         let mut again: Settings = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
         assert!(!again.migrate());
         assert_eq!(again.core_engine, CoreEngine::SingBox);

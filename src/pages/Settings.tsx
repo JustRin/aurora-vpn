@@ -260,7 +260,7 @@ export function Settings() {
                       type="number"
                       defaultValue={settings.tunMtu}
                       onBlur={(e) =>
-                        void save({ tunMtu: Number(e.target.value) || 9000 })
+                        void save({ tunMtu: Number(e.target.value) || (IS_ANDROID ? 1400 : 9000) })
                       }
                     />
                   </Field>
