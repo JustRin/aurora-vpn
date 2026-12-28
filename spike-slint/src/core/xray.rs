@@ -201,10 +201,12 @@ fn outbound(node: &ServerNode, tag: &str) -> Result<Value> {
     match node.protocol {
         Protocol::Masque => return Ok(masque_outbound(node, tag)),
         Protocol::Vless => {
-            let mut user = Map::new();
-            user.insert("id".into(), json!(node.uuid));
+            // Xray 26.12.22+ убрал `settings.vnext` и принимает плоский `settings`.
+            settings.insert("address".into(), json!(node.address));
+            settings.insert("port".into(), json!(node.port));
+            settings.insert("id".into(), json!(node.uuid));
             // Xray insists on the field being present; `none` is the classic value.
-            user.insert(
+            settings.insert(
                 "encryption".into(),
                 json!(if node.encryption().is_empty() {
                     "none"
@@ -213,44 +215,27 @@ fn outbound(node: &ServerNode, tag: &str) -> Result<Value> {
                 }),
             );
             if !node.flow.is_empty() && node.security != Security::None {
-                user.insert("flow".into(), json!(node.flow.as_ref()));
+                settings.insert("flow".into(), json!(node.flow.as_ref()));
             }
-            settings.insert(
-                "vnext".into(),
-                json!([{
-                    "address": node.address,
-                    "port": node.port,
-                    "users": [Value::Object(user)]
-                }]),
-            );
         }
         Protocol::Vmess => {
+            settings.insert("address".into(), json!(node.address));
+            settings.insert("port".into(), json!(node.port));
+            settings.insert("id".into(), json!(node.uuid));
+            settings.insert("alterId".into(), json!(node.alter_id()));
             settings.insert(
-                "vnext".into(),
-                json!([{
-                    "address": node.address,
-                    "port": node.port,
-                    "users": [{
-                        "id": node.uuid,
-                        "alterId": node.alter_id(),
-                        "security": if node.vmess_security().is_empty() {
-                            "auto"
-                        } else {
-                            node.vmess_security()
-                        }
-                    }]
-                }]),
+                "security".into(),
+                json!(if node.vmess_security().is_empty() {
+                    "auto"
+                } else {
+                    node.vmess_security()
+                }),
             );
         }
         Protocol::Trojan => {
-            settings.insert(
-                "servers".into(),
-                json!([{
-                    "address": node.address,
-                    "port": node.port,
-                    "password": node.password
-                }]),
-            );
+            settings.insert("address".into(), json!(node.address));
+            settings.insert("port".into(), json!(node.port));
+            settings.insert("password".into(), json!(node.password));
         }
         other => {
             return Err(AppError::msg(format!(
@@ -399,10 +384,14 @@ mod tests {
     fn reality_and_encryption_reach_the_outbound_verbatim() {
         let built = build(&[encrypted_node("a")], 24150, "warning").unwrap().unwrap();
         let out = &built.json["outbounds"][0];
-        let user = &out["settings"]["vnext"][0]["users"][0];
+        let settings = &out["settings"];
 
-        assert_eq!(user["encryption"], json!("mlkem768x25519plus.native.0rtt.KEY"));
-        assert_eq!(user["flow"], json!("xtls-rprx-vision"));
+        assert!(settings.get("vnext").is_none());
+        assert_eq!(settings["address"], json!("1.2.3.4"));
+        assert_eq!(settings["port"], json!(47182));
+        assert_eq!(settings["id"], json!("9deed72d-8f4a-42f8-8c22-ee0d5f6ed6c2"));
+        assert_eq!(settings["encryption"], json!("mlkem768x25519plus.native.0rtt.KEY"));
+        assert_eq!(settings["flow"], json!("xtls-rprx-vision"));
 
         let reality = &out["streamSettings"]["realitySettings"];
         assert_eq!(reality["publicKey"], json!("PBK"));
