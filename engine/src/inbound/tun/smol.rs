@@ -396,23 +396,37 @@ impl SmolStack {
             }
 
             // 3. Полузакрытие со стороны приложения / удалённого сервера.
+            // В `SynReceived`/`SynSent` закрывать сокет нельзя: `smoltcp::close()`
+            // сразу уводит его в `FinWait1` и теряет учёт `sent_syn`. Ждём `Established`.
+            let state = socket.state();
             if (s.tx_shutdown || s.dropped) && s.tx.is_empty() && !entry.closed_sent {
                 if socket.may_send() {
                     socket.close();
                     need_second_poll = true;
+                    entry.closed_sent = true;
+                } else if !matches!(state, TcpState::SynSent | TcpState::SynReceived) {
+                    entry.closed_sent = true;
                 }
-                entry.closed_sent = true;
             }
 
             // 4. Вторая сторона закрыла передачу или соединение оборвалось.
+            // Во время рукопожатия (`SynSent`/`SynReceived`) `smoltcp::may_recv()` возвращает
+            // `false` до прихода клиентского `ACK`; без этой проверки `s.rx_eof` залипал в `true`
+            // на всех новых соединениях, и `copy_bidirectional` слал `FIN` на сервер сразу после
+            // `ClientHello`, обрывая TLS 1.2/1.3 (ошибка `curl: (56)` даже на `direct`).
             let state = socket.state();
-            if !socket.may_recv() && !s.rx_eof {
+            let handshake = matches!(state, TcpState::SynSent | TcpState::SynReceived);
+            // `RST` в `SynReceived` возвращает сокет `smoltcp` обратно в `Listen` вместо `Closed`.
+            let reset_to_listen = state == TcpState::Listen;
+            if (reset_to_listen || (!handshake && !socket.may_recv())) && !s.rx_eof {
                 s.rx_eof = true;
                 if let Some(w) = s.rx_waker.take() {
                     w.wake();
                 }
             }
-            if matches!(state, TcpState::Closed | TcpState::Closing | TcpState::LastAck | TcpState::TimeWait) {
+            if reset_to_listen
+                || matches!(state, TcpState::Closed | TcpState::Closing | TcpState::LastAck | TcpState::TimeWait)
+            {
                 if !s.tx_closed_err {
                     s.tx_closed_err = true;
                     if let Some(w) = s.tx_waker.take() {
@@ -424,8 +438,12 @@ impl SmolStack {
             // 5. Уборка завершённых или брошенных сокетов.
             let stale_drop = s.dropped
                 && s.dropped_at.is_some_and(|at| at.elapsed() > DROPPED_LINGER);
-            if state == TcpState::Closed || (s.dropped && state == TcpState::TimeWait) || stale_drop {
-                if state != TcpState::Closed {
+            if reset_to_listen
+                || state == TcpState::Closed
+                || (s.dropped && state == TcpState::TimeWait)
+                || stale_drop
+            {
+                if state != TcpState::Closed && !reset_to_listen {
                     socket.abort();
                     need_second_poll = true;
                 }
@@ -706,5 +724,173 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(got, "стек должен вернуть ответ по IPv6 TCP");
+    }
+
+    /// Регрессия для P0 на Android: `poll()` сразу после `SYN` (пока сокет в `SynReceived`)
+    /// не должен выставлять `rx_eof = true`, иначе `copy_bidirectional` закрывает upstream
+    /// после `ClientHello` и рвёт TLS 1.2/1.3.
+    #[tokio::test]
+    async fn syn_received_poll_does_not_cause_premature_eof_during_tls() {
+        let cap = Arc::new(CaptureDev::default());
+        let accepted = Arc::new(Mutex::new(None::<BoxStream>));
+        let slot = accepted.clone();
+        let mut stack = SmolStack::new(
+            1300,
+            Some((Ipv4Addr::new(172, 19, 0, 1), 30)),
+            None,
+            cap.clone(),
+            Arc::new(|| {}),
+            move |stream, _| {
+                *slot.lock() = Some(stream);
+            },
+        );
+
+        let cli = Ipv4Addr::new(172, 19, 0, 1);
+        let srv = Ipv4Addr::new(142, 251, 157, 120);
+
+        // 1. Клиент шлёт SYN; сразу вызывается poll(), как в `smol_loop` на Android.
+        let syn = build_tcp_v4(cli, 52000, srv, 443, 1000, 0, TCP_SYN, b"");
+        let parsed = packet::parse(&syn).unwrap();
+        stack.ingest_tcp(&syn, &parsed);
+        stack.poll();
+        stack.poll();
+
+        let syn_ack = cap.tx.lock().pop().expect("SYN-ACK");
+        let srv_seq = u32::from_be_bytes(syn_ack[24..28].try_into().unwrap());
+        let mut stream = accepted.lock().take().expect("stream");
+
+        // 2. До прихода ACK/данных чтение должно ждать (Pending), а не возвращать EOF (Ok(0)).
+        let mut buf = [0u8; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), stream.read(&mut buf)).await.is_err(),
+            "SynReceived не должен давать EOF"
+        );
+
+        // 3. Клиент завершает рукопожатие и шлёт первый TLS-флайт (ClientHello).
+        let hello = b"client-hello-flight";
+        let ack_hello = build_tcp_v4(cli, 52000, srv, 443, 1001, srv_seq.wrapping_add(1), TCP_ACK | 0x08, hello);
+        let p = packet::parse(&ack_hello).unwrap();
+        stack.ingest_tcp(&ack_hello, &p);
+        stack.poll();
+
+        let n = stream.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], hello);
+
+        // 4. Повторное чтение сразу после ClientHello (как делает copy_bidirectional) должно ждать!
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), stream.read(&mut buf)).await.is_err(),
+            "Established после ClientHello не должен давать EOF"
+        );
+
+        // 5. Сервер отдаёт крупный TLS-ответ (5 КБ > MTU 1300).
+        let cert_flight = vec![0xab; 5000];
+        stream.write_all(&cert_flight).await.unwrap();
+        for _ in 0..10 {
+            stack.poll();
+            tokio::task::yield_now().await;
+        }
+        let sent_bytes: usize = cap
+            .tx
+            .lock()
+            .drain(..)
+            .filter_map(|pkt| {
+                let pp = packet::parse(&pkt)?;
+                let off = pp.l4 + usize::from(pkt[pp.l4 + 12] >> 4) * 4;
+                (off <= pp.total).then_some(pp.total - off)
+            })
+            .sum();
+        assert!(sent_bytes >= 1200, "ожидалась отправка сегментов сертификата, получено {sent_bytes} Б");
+
+        // 6. Клиент шлёт второй флайт (Finished + GET) — поток всё ещё жив.
+        let cli_seq = 1001 + hello.len() as u32;
+        let get = b"finished+GET";
+        let pkt_get = build_tcp_v4(cli, 52000, srv, 443, cli_seq, srv_seq.wrapping_add(1), TCP_ACK | 0x08, get);
+        let p = packet::parse(&pkt_get).unwrap();
+        stack.ingest_tcp(&pkt_get, &p);
+        stack.poll();
+        let n = stream.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], get);
+
+        // 7. Настоящий FIN от клиента должен наконец дать EOF (Ok(0)).
+        let fin = build_tcp_v4(cli, 52000, srv, 443, cli_seq + get.len() as u32, srv_seq.wrapping_add(1), TCP_ACK | 0x01, b"");
+        let p = packet::parse(&fin).unwrap();
+        stack.ingest_tcp(&fin, &p);
+        stack.poll();
+        assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_in_syn_received_waits_for_established_before_sending_fin() {
+        let cap = Arc::new(CaptureDev::default());
+        let accepted = Arc::new(Mutex::new(None::<BoxStream>));
+        let slot = accepted.clone();
+        let mut stack = SmolStack::new(
+            1300,
+            Some((Ipv4Addr::new(172, 19, 0, 1), 30)),
+            None,
+            cap.clone(),
+            Arc::new(|| {}),
+            move |stream, _| {
+                *slot.lock() = Some(stream);
+            },
+        );
+
+        let cli = Ipv4Addr::new(172, 19, 0, 1);
+        let srv = Ipv4Addr::new(93, 184, 216, 34);
+        let syn = build_tcp_v4(cli, 52001, srv, 443, 3000, 0, TCP_SYN, b"");
+        let parsed = packet::parse(&syn).unwrap();
+        stack.ingest_tcp(&syn, &parsed);
+        let syn_ack = cap.tx.lock().pop().expect("SYN-ACK");
+        let srv_seq = u32::from_be_bytes(syn_ack[24..28].try_into().unwrap());
+        let mut stream = accepted.lock().take().expect("stream");
+
+        // Upstream закрылся ещё до ACK клиента — FIN должен уйти после Established, а не потеряться.
+        stream.shutdown().await.unwrap();
+        stack.poll();
+        assert!(cap.tx.lock().is_empty(), "в SynReceived FIN слать рано");
+
+        let ack = build_tcp_v4(cli, 52001, srv, 443, 3001, srv_seq.wrapping_add(1), TCP_ACK, b"");
+        let p = packet::parse(&ack).unwrap();
+        stack.ingest_tcp(&ack, &p);
+        stack.poll();
+
+        let got_fin = cap.tx.lock().drain(..).any(|pkt| {
+            packet::parse(&pkt).is_some_and(|pp| packet::tcp_flags(&pkt, &pp) & 0x01 != 0)
+        });
+        assert!(got_fin, "после Established должен уйти FIN");
+    }
+
+    #[tokio::test]
+    async fn rst_in_syn_received_cleans_up_socket_and_wakes_reader() {
+        let cap = Arc::new(CaptureDev::default());
+        let accepted = Arc::new(Mutex::new(None::<BoxStream>));
+        let slot = accepted.clone();
+        let mut stack = SmolStack::new(
+            1300,
+            Some((Ipv4Addr::new(172, 19, 0, 1), 30)),
+            None,
+            cap.clone(),
+            Arc::new(|| {}),
+            move |stream, _| {
+                *slot.lock() = Some(stream);
+            },
+        );
+
+        let cli = Ipv4Addr::new(172, 19, 0, 1);
+        let srv = Ipv4Addr::new(93, 184, 216, 34);
+        let syn = build_tcp_v4(cli, 52002, srv, 443, 4000, 0, TCP_SYN, b"");
+        let parsed = packet::parse(&syn).unwrap();
+        stack.ingest_tcp(&syn, &parsed);
+        let mut stream = accepted.lock().take().expect("stream");
+        assert_eq!(stack.active_count(), 1);
+
+        let rst = build_tcp_v4(cli, 52002, srv, 443, 4001, 0, 0x04, b"");
+        let p = packet::parse(&rst).unwrap();
+        stack.ingest_tcp(&rst, &p);
+        stack.poll();
+
+        assert_eq!(stack.active_count(), 0);
+        let mut buf = [0u8; 16];
+        assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
     }
 }
